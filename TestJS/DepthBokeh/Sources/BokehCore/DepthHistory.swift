@@ -24,8 +24,10 @@ public final class DepthHistory {
     public var samples = 5
     /// 没测到时最多沿用多少张深度（30 张 ≈ 1 秒）
     public var maxHold = 30
+    /// 默认洞占比启用阈值（系统滤波过的深度没有洞，静态共享给拍照分析）
+    public static let defaultActivateHoles: Float = 0.05
     /// 洞占多少以上才启用 / 少于多少就停用（系统滤波过的深度没有洞）
-    public var activateHoles: Float = 0.05
+    public var activateHoles: Float = DepthHistory.defaultActivateHoles
     public var deactivateHoles: Float = 0.005
     /// 整体平移的修正留多少不修（每帧）：真的整体变化按这个速度被历史吸收
     public var offsetLeak: Float = 0.05

@@ -201,9 +201,9 @@ public final class MetalBokehRenderer {
         enc.label = "景深"
 
         // ---- 1. 缩小 + 亮度 ----
-        // 低分辨率原图：实时预览时留两份轮流写（沿用旧深度的帧要和上一帧比，见 StaleDepth）
-        let low = temporal.map { $0.color[$0.cur] } ?? ws.low
-        let lumaTex = temporal?.luma[temporal!.cur] ?? ws.luma
+        // 低分辨率原图：实时预览时由 temporal 持有双缓冲，拍照编辑（temporal == nil）按需分配工作区里的低分辨率原图
+        let low = temporal.map { $0.color[$0.cur] } ?? ws.ensureLow(device: device)
+        let lumaTex = temporal?.luma[temporal!.cur] ?? ws.ensureLuma(device: device)
         // 同时在全分辨率上逐像素算高光图 ws.hi（BokehRenderer.highlightMaps），给 boostKernel 用
         var down = GPUDown(cropOrigin: composite.cropOrigin, cropSize: composite.cropSize,
                            samples: Int32(min(4, max(1, Int((reg.width / Float(lw) / 2).rounded(.up))))),
@@ -233,18 +233,19 @@ public final class MetalBokehRenderer {
                 e.setTexture(t.suspect[1 - t.suspectCur], index: 4)
                 self.setValue(e, &mp, 0)
             }
-            let bw = ws.qNow.width, bh = ws.qNow.height
+            let q = ws.ensureStaleQuarter(device: device)
+            let bw = q.now.width, bh = q.now.height
             run(enc, "staleQuarterKernel", bw, bh) { e in
                 e.setTexture(low, index: 0); e.setTexture(t.color[prev], index: 1); e.setTexture(ws.staleU, index: 2)
-                e.setTexture(ws.qNow, index: 3); e.setTexture(ws.qPrev, index: 4); e.setTexture(ws.qU, index: 5)
+                e.setTexture(q.now, index: 3); e.setTexture(q.prev, index: 4); e.setTexture(q.u, index: 5)
             }
             run(enc, "staleFlowKernel", bw, bh) { e in
-                e.setTexture(ws.qNow, index: 0); e.setTexture(ws.qPrev, index: 1); e.setTexture(ws.qU, index: 2)
-                e.setTexture(ws.qFlow, index: 3)
+                e.setTexture(q.now, index: 0); e.setTexture(q.prev, index: 1); e.setTexture(q.u, index: 2)
+                e.setTexture(q.flow, index: 3)
             }
             run(enc, "staleWarpKernel", lw, lh) { e in
                 e.setTexture(t.depth[prev], index: 0); e.setTexture(low, index: 1); e.setTexture(t.color[prev], index: 2)
-                e.setTexture(ws.staleU, index: 3); e.setTexture(ws.qFlow, index: 4); e.setTexture(ws.depthA, index: 5)
+                e.setTexture(ws.staleU, index: 3); e.setTexture(q.flow, index: 4); e.setTexture(ws.depthA, index: 5)
             }
             guidedGray(enc, ws, guide: lumaTex, input: ws.depthA, output: ws.r1a, radius: gfRadius)
             run(enc, "staleSnapKernel", lw, lh) { e in
@@ -418,16 +419,17 @@ public final class MetalBokehRenderer {
         for k in 0...zeroIndex { encodeLayer(enc, ws, passes[k], centers[k], into: ws.acc) }
         // 补洞
         pullPush(enc, ws)
-        // 前景层：加法累积
+        // 前景层：加法累积（没有前景层时跳过分配 fg 缓冲，省 16 字节/像素）
         let hasForeground = zeroIndex + 1 < centers.count
+        let fgBuf = hasForeground ? ws.ensureForeground(device: device) : ws.acc
         if hasForeground {
-            clear(enc, ws.fg, count: lw * lh)
-            for k in (zeroIndex + 1)..<centers.count { encodeLayer(enc, ws, passes[k], centers[k], into: ws.fg) }
+            clear(enc, fgBuf, count: lw * lh)
+            for k in (zeroIndex + 1)..<centers.count { encodeLayer(enc, ws, passes[k], centers[k], into: fgBuf) }
         }
         var fgFlag: Int32 = hasForeground ? 1 : 0
         run(enc, "finishBokehKernel", lw, lh) { e in
             e.setBuffer(ws.acc, offset: 0, index: 0); e.setBuffer(ws.filled[0], offset: 0, index: 1)
-            e.setBuffer(ws.fg, offset: 0, index: 2); self.setValue(e, &fgFlag, 3)
+            e.setBuffer(fgBuf, offset: 0, index: 2); self.setValue(e, &fgFlag, 3)
             e.setTexture(ws.bokeh, index: 0)
         }
 
@@ -665,10 +667,12 @@ public final class MetalBokehRenderer {
         return t
     }
 
-    /// 同步读回一张 r32Float / rgba32Float 纹理（每个像素 1 或 4 个 Float）
+    /// 同步读回一张 r32Float / rgba32Float / rgba16Float 纹理（每个像素 1 或 4 个 Float）
     public func readBack(_ texture: MTLTexture) -> [Float] {
-        let channels = texture.pixelFormat == .rgba32Float ? 4 : 1
-        let bytesPerRow = texture.width * channels * 4
+        let isHalf4 = texture.pixelFormat == .rgba16Float
+        let channels = (texture.pixelFormat == .rgba32Float || isHalf4) ? 4 : 1
+        let bytesPerComponent = isHalf4 ? 2 : 4
+        let bytesPerRow = texture.width * channels * bytesPerComponent
         let length = bytesPerRow * texture.height
         guard let buffer = device.makeBuffer(length: length, options: .storageModeShared),
               let cb = commandQueue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else { return [] }
@@ -679,6 +683,15 @@ public final class MetalBokehRenderer {
         blit.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        #if arch(arm64)
+        if isHalf4 {
+            let count = texture.width * texture.height * 4
+            let p = buffer.contents().bindMemory(to: Float16.self, capacity: count)
+            var out = [Float](repeating: 0, count: count)
+            for i in 0..<count { out[i] = Float(p[i]) }
+            return out
+        }
+        #endif
         let p = buffer.contents().bindMemory(to: Float.self, capacity: length / 4)
         return Array(UnsafeBufferPointer(start: p, count: length / 4))
     }
@@ -721,7 +734,7 @@ public final class MetalTemporalState {
         guard w != width || h != height || luma.isEmpty else { return }
         width = w; height = h
         func make(_ f: MTLPixelFormat) -> [MTLTexture] { (0..<2).map { _ in Workspace.texture(device, w, h, f) } }
-        luma = make(.r32Float); depth = make(.r32Float); boost = make(.r32Float); bokeh = make(.rgba32Float)
+        luma = make(.r32Float); depth = make(.r32Float); boost = make(.r32Float); bokeh = make(.rgba16Float)
         color = make(.rgba32Float); suspect = make(.r32Float)
         hasDepthHistory = false; hasBoostHistory = false; hasBokehHistory = false
         suspectValid = false
@@ -732,20 +745,41 @@ public final class MetalTemporalState {
 // MARK: - 工作区（低分辨率上的中间结果）
 
 final class Workspace {
+    struct StaleQuarter {
+        let now, prev, u, flow: MTLTexture
+    }
+
     let width: Int, height: Int
-    let low, luma, depthA, depthB, blend: MTLTexture
+    private var _low: MTLTexture?
+    private var _luma: MTLTexture?
+    let depthA, depthB, blend: MTLTexture
     let f4a, f4b, f4c, m1, m2, m3: MTLTexture
     let core, depthCore, alpha, r1a, r1b: MTLTexture
-    let s, maxC, localMean, boost, bokeh, w: MTLTexture
-    /// 高光图：rgb = 颜色 × k² 的面积平均，a = 覆盖范围里最亮像素的最亮通道（downsampleKernel 写，boostKernel 读）
+    /// 高光图：rgb = 颜色 × k² 的面积平均，a = 覆盖范围里最亮像素的最亮通道（downsampleKernel 写，boostKernel 读；
+    /// 值域 [0, 1]，使用 rgba16Float 减半带宽和显存）
     let hi: MTLTexture
-    /// 沿用旧深度时（StaleDepth）：变了的程度 U、贴边范围 Us；1/4 分辨率的颜色、U、运动
-    let staleU, staleUs, qNow, qPrev, qU, qFlow: MTLTexture
-    let src, layerPos, prefix, lowOut, acc, fg: MTLBuffer
+    /// 沿用旧深度时（StaleDepth）：变了的程度 U、贴边范围 Us（阶段 2 后与阶段 5 的 s / maxC 生命周期完全不相交）
+    let staleU, staleUs: MTLTexture
+    private var staleQuarter: StaleQuarter?
+    let src, layerPos, prefix, lowOut, acc: MTLBuffer
+    private var _fg: MTLBuffer?
     let tiles, dilated, rowMask: MTLBuffer
     let levelDims: [(Int, Int)]
     let pulled: [MTLBuffer]   // [0] 不用（第 0 级就是 acc）
     let filled: [MTLBuffer]
+
+    // 生命周期严格不相交的纹理别名（同一次串行 compute encoder 内按阶段顺序复用，零精度损失）：
+    //  - bokeh（阶段 6–8）复用 f4a（阶段 4 结束后不再使用）
+    //  - s / maxC（阶段 5）复用 staleU / staleUs（阶段 2 结束后不再使用）
+    //  - localMean（阶段 5）复用 r1b（阶段 4 结束后不再使用）
+    //  - w（阶段 7–8）复用 r1a（阶段 5 box 结束后不再使用）
+    //  - boost（仅 temporal == nil 时写入）复用 blend（仅 temporal != nil 时使用）
+    var bokeh: MTLTexture { f4a }
+    var s: MTLTexture { staleU }
+    var maxC: MTLTexture { staleUs }
+    var localMean: MTLTexture { r1b }
+    var w: MTLTexture { r1a }
+    var boost: MTLTexture { blend }
 
     static func texture(_ device: MTLDevice, _ w: Int, _ h: Int, _ f: MTLPixelFormat) -> MTLTexture {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: w, height: h, mipmapped: false)
@@ -759,20 +793,16 @@ final class Workspace {
         func t1() -> MTLTexture { Self.texture(device, width, height, .r32Float) }
         func t4() -> MTLTexture { Self.texture(device, width, height, .rgba32Float) }
         func buf(_ bytes: Int) -> MTLBuffer { device.makeBuffer(length: max(16, bytes), options: .storageModePrivate)! }
-        low = t4(); luma = t1(); depthA = t1(); depthB = t1(); blend = t1()
+        depthA = t1(); depthB = t1(); blend = t1()
         f4a = t4(); f4b = t4(); f4c = t4(); m1 = t4(); m2 = t4(); m3 = t4()
         core = t1(); depthCore = t1(); alpha = t1(); r1a = t1(); r1b = t1()
-        s = t1(); maxC = t1(); localMean = t1(); boost = t1(); bokeh = t4(); w = t1()
-        hi = t4()
+        hi = Self.texture(device, width, height, .rgba16Float)
         staleU = t1(); staleUs = t1()
-        let bw = (width + StaleDepth.block - 1) / StaleDepth.block, bh = (height + StaleDepth.block - 1) / StaleDepth.block
-        qNow = Self.texture(device, bw, bh, .rgba32Float); qPrev = Self.texture(device, bw, bh, .rgba32Float)
-        qU = Self.texture(device, bw, bh, .r32Float); qFlow = Self.texture(device, bw, bh, .rgba32Float)
         let n = width * height
         src = buf(n * 16); layerPos = buf(n * 8)
         prefix = buf((width + 1) * height * 16)
         lowOut = buf(((width + 1) / 2) * ((height + 1) / 2) * 16)
-        acc = buf(n * 16); fg = buf(n * 16)
+        acc = buf(n * 16)
         let tx = (width + MetalBokehRenderer.tile - 1) / MetalBokehRenderer.tile
         let ty = (height + MetalBokehRenderer.tile - 1) / MetalBokehRenderer.tile
         tiles = buf(tx * ty * 4); dilated = buf(tx * ty * 4); rowMask = buf(ty * 4)
@@ -784,6 +814,40 @@ final class Workspace {
         levelDims = dims
         pulled = dims.enumerated().map { i, d in i == 0 ? buf(16) : buf(d.0 * d.1 * 16) }
         filled = dims.map { d in buf(d.0 * d.1 * 16) }
+    }
+
+    func ensureLow(device: MTLDevice) -> MTLTexture {
+        if let t = _low { return t }
+        let t = Self.texture(device, width, height, .rgba32Float)
+        _low = t
+        return t
+    }
+
+    func ensureLuma(device: MTLDevice) -> MTLTexture {
+        if let t = _luma { return t }
+        let t = Self.texture(device, width, height, .r32Float)
+        _luma = t
+        return t
+    }
+
+    func ensureStaleQuarter(device: MTLDevice) -> StaleQuarter {
+        if let q = staleQuarter { return q }
+        let bw = (width + StaleDepth.block - 1) / StaleDepth.block
+        let bh = (height + StaleDepth.block - 1) / StaleDepth.block
+        let q = StaleQuarter(
+            now: Self.texture(device, bw, bh, .rgba32Float),
+            prev: Self.texture(device, bw, bh, .rgba32Float),
+            u: Self.texture(device, bw, bh, .r32Float),
+            flow: Self.texture(device, bw, bh, .rgba32Float))
+        staleQuarter = q
+        return q
+    }
+
+    func ensureForeground(device: MTLDevice) -> MTLBuffer {
+        if let b = _fg { return b }
+        let b = device.makeBuffer(length: max(16, width * height * 16), options: .storageModePrivate)!
+        _fg = b
+        return b
     }
 }
 

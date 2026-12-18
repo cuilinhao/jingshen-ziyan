@@ -60,6 +60,8 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
     private var instanceColors: PlanarImage?
     private var instanceRevision = 0
     private var maskRevision = 0
+    /// 上一次人像实例结果里是否检测到 ≥ 2 个人（多人场景时与人像遮罩同帧原子发布，避免跨帧错位）
+    private var hasMultiplePeople = false
     private var lastInstanceStart: TimeInterval = -1
     private var generation = 0
     /// 最近一秒每次分割的开始时间和耗时（毫秒），状态栏显示
@@ -133,6 +135,7 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
         instances = nil
         instanceColors = nil
         instanceRevision &+= 1
+        hasMultiplePeople = false
         lastInstanceStart = -1
         generation &+= 1
         lastStart = -1
@@ -179,10 +182,10 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
             personInterval = (personChanged ?? moving) ? 0.1 : 0.2
         }
         let doPerson = personPending || now - lastStart >= personInterval
-        // 人像实例（把对焦的人和画面上挨着的别人分开）：比人像遮罩跑得少。点了对焦 / 换了相机马上跑；
-        // 对焦在人身上时，人在动每秒 5 次，不动每秒 2 次（分析时会按整体平移挪到这一帧）；对焦点不在人身上不跑
+        // 人像实例（把对焦的人和画面上挨着的别人分开）：单人时比人像遮罩跑得少以省电；
+        // 多人同框且对焦在人身上时与人像遮罩同帧耦合运行并原子发布，避免两张遮罩时间戳错位。
         let instanceInterval: TimeInterval = (personChanged ?? moving) ? 0.2 : 0.5
-        let doInstances = doPerson && (personPending || (onPerson && now - lastInstanceStart >= instanceInterval))
+        let doInstances = doPerson && (personPending || (onPerson && (hasMultiplePeople || now - lastInstanceStart >= instanceInterval)))
         if moving { movedSinceObjects = true }
         var doObjects = false
         if !onPerson {
@@ -224,6 +227,15 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
                 ? Self.personInstanceLabels(pixelBuffer, request: self.personInstanceRequest, orientation: orientation)
                 : nil
             let hasInstances = people.map { m in m.values.contains { $0 > 0.5 } } ?? false
+            let multiPeople: Bool = {
+                guard hasInstances, let people else { return false }
+                var first = 0
+                for v in people.values where v > 0.5 {
+                    let id = Int(v.rounded())
+                    if first == 0 { first = id } else if id != first { return true }
+                }
+                return false
+            }()
             let labels = runObjects ? Self.objectLabels(pixelBuffer, request: self.objectRequest, orientation: orientation) : nil
             let hasObjects = labels.map { m in m.values.contains { $0 > 0.5 } } ?? false
             // 同一帧的小图（160 长边够判断哪里变了）
@@ -236,6 +248,13 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
                     self.maskColors = hasPerson ? thumb : nil
                     self.faceBand = hasPerson ? seg?.faceBand : nil
                     self.maskRevision &+= 1
+                    // 画面里已经没有人时，同步清掉残留的旧人像实例（避免旧实例继续从物体遮罩里挖洞）
+                    if !hasPerson && !doInstances && self.instances != nil {
+                        self.instances = nil
+                        self.instanceColors = nil
+                        self.instanceRevision &+= 1
+                        self.hasMultiplePeople = false
+                    }
                 }
                 if runObjects {
                     self.objects = hasObjects ? labels : nil
@@ -246,6 +265,7 @@ final class PersonSegmenter: @unchecked Sendable {   // 可变状态都由 lock 
                     self.instances = hasInstances ? people : nil
                     self.instanceColors = hasInstances ? thumb : nil
                     self.instanceRevision &+= 1
+                    self.hasMultiplePeople = multiPeople
                 }
             }
             if hasPerson { self.lastPersonSeen = now }

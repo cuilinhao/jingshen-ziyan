@@ -58,6 +58,10 @@ public final class LivePreviewPipeline {
         /// 人像实例分割的标签图（整个相机画面，0 = 不是人，1…N = 各个人）：不是对焦的那个人、深度也对不上的，
         /// 从人像遮罩里去掉（对焦的人后面挨着的人照常虚化）
         public var personInstances: FloatMap?
+        /// 算人像实例那一帧的小图（整个相机画面，线性光）；分析时按整体平移挪到这一帧
+        public var personInstanceColors: PlanarImage?
+        /// 人像实例标签图的版本号（没变时复用上次拆出来的遮罩）；0 = 每帧重新拆
+        public var personInstanceRevision: Int
         /// 画面的 35mm 等效焦距（毫米，已含裁切；1× = 24mm）。nil = 按 1× 的标定（LiveFrameAnalyzer.Frame.focalLength35mm）
         public var focalLength35mm: Float?
         /// 锁定对焦（LiveFrameAnalyzer.Frame.focusLocked）
@@ -69,12 +73,15 @@ public final class LivePreviewPipeline {
                     focusPoint: (x: Float, y: Float), focusTapped: Bool, time: Double, personMask: FloatMap? = nil,
                     personMaskColors: PlanarImage? = nil, depthAge: Int = 0,
                     objectLabels: FloatMap? = nil, objectColors: PlanarImage? = nil, objectRevision: Int = 0,
-                    personInstances: FloatMap? = nil, focalLength35mm: Float? = nil, focusLocked: Bool = false,
+                    personInstances: FloatMap? = nil, personInstanceColors: PlanarImage? = nil,
+                    personInstanceRevision: Int = 0, focalLength35mm: Float? = nil, focusLocked: Bool = false,
                     faceBand: FloatMap? = nil) {
             self.faceBand = faceBand
             self.focusLocked = focusLocked
             self.focalLength35mm = focalLength35mm
             self.personInstances = personInstances
+            self.personInstanceColors = personInstanceColors
+            self.personInstanceRevision = personInstanceRevision
             self.objectRevision = objectRevision
             self.objectLabels = objectLabels
             self.objectColors = objectColors
@@ -165,6 +172,7 @@ public final class LivePreviewPipeline {
             personMaskColors: frame.personMaskColors, depthAge: frame.depthAge,
             objectLabels: frame.objectLabels, objectColors: frame.objectColors,
             objectRevision: frame.objectRevision, personInstances: frame.personInstances,
+            personInstanceColors: frame.personInstanceColors, personInstanceRevision: frame.personInstanceRevision,
             focalLength35mm: frame.focalLength35mm, focusLocked: frame.focusLocked, faceBand: frame.faceBand))
         lastPlan = plan
         lap("分析")

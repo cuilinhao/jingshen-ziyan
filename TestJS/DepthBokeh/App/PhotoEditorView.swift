@@ -23,6 +23,7 @@ struct PhotoEditorView: View {
     /// 光圈拨到「关闭」以前的那一档（关闭时点照片，回到这一档）
     @State private var lastOnIndex: Int
     @State private var saved = false
+    @State private var isSaving = false
     @State private var savedToast = false
     @State private var noticeShown = false
     @Environment(\.dismiss) private var dismiss
@@ -111,7 +112,7 @@ struct PhotoEditorView: View {
                         .foregroundStyle(saved ? Color.white.opacity(0.7) : Color.black)
                         .background(saved ? Color.white.opacity(0.12) : Color.yellow, in: Capsule())
                 }
-                .disabled(editor.image == nil || saved)
+                .disabled(editor.image == nil || saved || isSaving)
             }
         }
     }
@@ -241,13 +242,23 @@ struct PhotoEditorView: View {
     }
 
     private func save() {
-        guard let img = shownImage else { return }
-        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-        saved = true
-        withAnimation { savedToast = true }
-        Task {
-            try? await Task.sleep(for: .seconds(1.6))
-            withAnimation { savedToast = false }
+        guard !isSaving, !saved else { return }
+        isSaving = true
+        let finish: (UIImage?) -> Void = { img in
+            isSaving = false
+            guard let img else { return }
+            UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+            saved = true
+            withAnimation { savedToast = true }
+            Task {
+                try? await Task.sleep(for: .seconds(1.6))
+                withAnimation { savedToast = false }
+            }
+        }
+        if depthOff {
+            editor.prepareOriginal(completion: finish)
+        } else {
+            editor.renderFullResolution(completion: finish)
         }
     }
 

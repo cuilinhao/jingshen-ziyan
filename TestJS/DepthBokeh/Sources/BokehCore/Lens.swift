@@ -121,6 +121,12 @@ public struct LensParameters: Equatable {
         self.relativeScale = relativeScale
     }
 
+    /// 相机当前倍率的 35mm 等效焦距：单目 AI 深度不传焦距（保持 1× 标定，和相册导入一致），
+    /// 硬件深度（LiDAR / 双摄）按 1× = 24mm 换算。
+    public static func effectiveFocalLength35mm(zoom: Float, isMonocular: Bool) -> Float? {
+        isMonocular ? nil : zoom * referenceFocalLength
+    }
+
     /// `.system`：按画面的 35mm 等效焦距（毫米，已含数码裁切；1× = 24mm）换算，每个 LensParameters 只调用一次。
     ///
     /// 模型本身不看焦距，以前 4×（100mm）和 1× 用同一组参数：对焦远处 3.75 m 的人时，前面 0.25（1/米）的全清晰区
@@ -140,6 +146,15 @@ public struct LensParameters: Equatable {
         backTolerance /= s
         frontSlope *= s
         backSlope *= s
+    }
+
+    /// 主体身份归属判定用的参考镜头（与用户收小光圈解耦，保留当前焦段缩放与对焦面）：
+    /// 当用户把光圈收到 ƒ4 / ƒ8 / ƒ16 时，光学虚化变浅，但「谁是对焦的人」「人像遮罩里的远景空隙」
+    /// 不应随光圈收小而膨胀归入主体；开大光圈（如 ƒ1.4）时仍保持不宽于当前光学清晰区。
+    public func identityReference(maxFNumber: Float = 2.8) -> LensParameters {
+        var copy = self
+        copy.fNumber = min(fNumber, maxFNumber)
+        return copy
     }
 
     /// 虚化半径不超过长边 limit（比例）的视差范围 [low, high]。虚化在对焦面两侧各自随视差差单调变大，

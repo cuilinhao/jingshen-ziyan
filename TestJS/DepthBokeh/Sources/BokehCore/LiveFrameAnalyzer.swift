@@ -283,12 +283,8 @@ public final class LiveFrameAnalyzer {
         lens.maxBlurFraction *= effectAmount
 
         // 4. 分层位置：按这一帧的深度范围（模糊半径单调随视差变化，范围两端就是最远 / 最近）
-        var dMin = Float.infinity, dMax = -Float.infinity
-        for v in map.values where v.isFinite { dMin = min(dMin, v); dMax = max(dMax, v) }
-        if !dMin.isFinite { dMin = focusD; dMax = focusD }
-        let sMin = min(0, lens.signedBlurRadius(disparity: dMin, imageLongSide: lowLongSide))
-        let sMax = max(0, lens.signedBlurRadius(disparity: dMax, imageLongSide: lowLongSide))
-        let centers = BokehRenderer.layerCenters(sMin: sMin, sMax: sMax, perSide: settings.layersPerSide)
+        let centers = Self.computeLayerCenters(map: map, focusDisparity: focusD, lens: lens,
+                                               lowLongSide: lowLongSide, perSide: settings.layersPerSide)
 
         // 5. 手机是否在动：裁切后小图的亮度和上一帧比，整体平移多少
         var shift: Float = 0
@@ -329,158 +325,80 @@ public final class LiveFrameAnalyzer {
                 return s
             }
             var person = frame.personMask?.centerCropped(by: c)
-            // 眼镜带和遮罩是同一帧算的：一起对齐到这一帧
+            // 眼镜带和遮罩是同一帧算的：复用同一次运动估计一起对齐到这一帧
             var faceBand = frame.faceBand?.centerCropped(by: c)
             var maskValid: [Float]?
             if let pm = person, let then = frame.personMaskColors?.centerCropped(by: c), let colors {
-                let aligned = Self.alignMask(pm, maskColors: then, colors: colors, colorsSmall: small(for: then, colors))
+                let alignment = Self.estimateMaskAlignment(maskColors: then, colors: colors,
+                                                           colorsSmall: small(for: then, colors))
+                let aligned = Self.applyMaskAlignment(pm, alignment: alignment, computeChanged: true)
                 person = aligned.mask
                 personStale = aligned.changed >= Self.maskStaleFraction
                 maskValid = aligned.stale.map { $0.map { 1 - $0 } }
                 faceBand = faceBand.map {
-                    Self.alignMask($0, maskColors: then, colors: colors, colorsSmall: small(for: then, colors)).mask
+                    Self.applyMaskAlignment($0, alignment: alignment, computeChanged: false).mask
                 }
             }
             let band = Self.edgeBand(map, relative: frame.relativeDepth, matte: matte)
-            // 眼镜带里离脸不远的软边也算人（伸出脸外的镜片），深度测得出是后面东西的不算（SubjectMatte.accessories）
             var accessories: FloatMap?
-            if let pm = person, let fb = faceBand,
-               let added = SubjectMatte.accessories(pm, faceBand: fb, depth: map, lens: lens, parameters: matte, band: band) {
-                person = SubjectMatte.withAccessories(pm, adding: added)
-                accessories = added
-            }
-            // 按人像遮罩（所有人）修深度边缘：头发、眼镜用这个人自己的深度，旁边那圈光晕用背景的深度。
-            // 眼镜带新算进人的镜片整片不可信，从脸上填过去。只修边，糊多少照样看镜头（SegmentEdgeRepair）
             if let pm = person {
-                map = SegmentEdgeRepair.repair(depth: map, segments: pm, valid: maskValid, band: band,
-                                               untrusted: accessories)
+                let resolved = GlassesResolver.resolveLive(person: pm, faceBand: faceBand, depth: map,
+                                                           lens: lens, matte: matte, band: band)
+                person = resolved.person
+                accessories = resolved.accessories
             }
-            let allPeople = person
-            var focusedPerson: FloatMap?
-            var excludedPeople: FloatMap?
-            // 人像遮罩分不出是谁（画面上挨着的人连成一片），这里只留对焦点上的那一个人；
-            // 别的人不管多远、挨不挨着，都从遮罩里去掉，清晰还是虚化交给深度（镜头）决定
-            if person != nil || frame.personInstances != nil {
-                var base = person ?? FloatMap(width: map.width, height: map.height)
-                var focusLabel: Int?
-                if let labels = frame.personInstances {
-                    var parts: [(label: Int, mask: FloatMap)]
-                    let then: PlanarImage?
-                    if let k = personInstanceCache, frame.personInstanceRevision != 0,
-                       k.revision == frame.personInstanceRevision, k.crop == c, k.w == map.width, k.h == map.height {
-                        parts = k.parts
-                        then = k.colors
+            var instanceInput: SubjectInstanceInput?
+            if let labels = frame.personInstances {
+                let parts: [(label: Int, mask: FloatMap)]
+                let then: PlanarImage?
+                if let k = personInstanceCache, frame.personInstanceRevision != 0,
+                   k.revision == frame.personInstanceRevision, k.crop == c, k.w == map.width, k.h == map.height {
+                    parts = k.parts
+                    then = k.colors
+                } else {
+                    parts = Self.instanceMasks(labels, crop: c, width: map.width, height: map.height)
+                    then = frame.personInstanceColors?.centerCropped(by: c)
+                    personInstanceCache = (frame.personInstanceRevision, c, map.width, map.height, parts, then)
+                }
+                let alignment: (() -> MaskAlignment?)? = then.flatMap { t in
+                    colors.map { cur in
+                        { Self.estimateMaskAlignment(maskColors: t, colors: cur, colorsSmall: small(for: t, cur)) }
+                    }
+                }
+                instanceInput = SubjectInstanceInput(labels: labels, parts: parts, streamPoint: p,
+                                                     alignment: alignment)
+            }
+            let mapW = map.width, mapH = map.height
+            let objectReach = max(2, Int((Float(max(frame.disparity.width, frame.disparity.height)) / 40).rounded()))
+            seeds = Self.resolveSubjectAndSeeds(
+                depth: &map, colors: colors, focusDisparity: focusD, focusPoint: (fx, fy),
+                relativeDepth: frame.relativeDepth, relativeScale: relativeScale, lens: lens, matte: matte,
+                band: band, person: person, maskValid: maskValid, accessories: accessories, transmission: nil,
+                instances: instanceInput, objectReach: objectReach, measuredMask: measuredMask,
+                objectFocusPoint: (fx, fy), highlightExclusion: nil,
+                selectObject: {
+                    guard let labels = frame.objectLabels else { return nil }
+                    let selected: (mask: FloatMap?, colors: PlanarImage?)
+                    if let k = objectCache, frame.objectRevision != 0, k.revision == frame.objectRevision,
+                       k.point == p, k.crop == c, k.w == mapW, k.h == mapH {
+                        selected = (k.mask, k.colors)
                     } else {
-                        parts = Self.instanceMasks(labels, crop: c, width: map.width, height: map.height)
-                        then = frame.personInstanceColors?.centerCropped(by: c)
-                        personInstanceCache = (frame.personInstanceRevision, c, map.width, map.height, parts, then)
+                        let inst = SubjectMatte.instanceAt(labels, point: p)
+                        selected = (inst?.centerCropped(by: c).resized(width: mapW, height: mapH),
+                                    frame.objectColors?.centerCropped(by: c))
+                        objectCache = (frame.objectRevision, p, c, mapW, mapH, selected.mask, selected.colors)
                     }
-                    // 人像实例对不上人像遮罩的（Vision 把一大片背景编成了「一个人」）不用
-                    parts = Self.plausibleInstances(parts, people: person)
-                    if person != nil {
-                        focusLabel = Self.focusedInstance(labels, point: p, cropPoint: (fx, fy), parts: parts, depth: map,
-                                                          lens: lens, limit: 2 * matte.sharpLimit)
+                    guard var object = selected.mask else { return nil }
+                    var objectChanged: [Float]?
+                    if let then = selected.colors, let colors {
+                        let aligned = Self.alignMask(object, maskColors: then, colors: colors,
+                                                     colorsSmall: small(for: then, colors))
+                        object = aligned.mask
+                        objectStale = aligned.changed >= Self.maskStaleFraction
+                        objectChanged = aligned.stale ?? [Float](repeating: 0, count: mapW * mapH)
                     }
-                    if var others = Self.otherInstances(parts, except: focusLabel) {
-                        // 实例也是几帧之前算的：和遮罩一样按整体平移挪到这一帧
-                        if let then, let colors {
-                            others = Self.alignMask(others, maskColors: then, colors: colors,
-                                                    colorsSmall: small(for: then, colors)).mask
-                        }
-                        excludedPeople = others
-                        base = Self.removing(others, from: base)
-                    }
-                    // 只留对焦的那个人附近（外加一圈头发、眼镜）：挨着他、但 Vision 没编上号的第 5 个人不跟着清晰
-                    if let fl = focusLabel, let part = parts.first(where: { $0.label == fl }) {
-                        var outside = Self.outsideOf(part.mask)
-                        if let then, let colors {
-                            // 画面从那以后变了的地方（人在动）不限制：1 − 对齐后的「外面」
-                            outside = Self.alignMask(outside, maskColors: then, colors: colors,
-                                                     colorsSmall: small(for: then, colors)).mask
-                        }
-                        base = Self.removing(outside, from: base)
-                    }
-                }
-                // 对焦的人有编号：遮罩里剩下的就是他。没有（没有人像实例，或者他是 Vision 没编上号的第 5 个人）：
-                // 分不出是谁，只留遮罩里深度对得上的那部分
-                if focusLabel != nil {
-                    focusedPerson = base
-                    person = nil
-                } else {
-                    person = Self.depthRestricted(base, depth: map, lens: lens, limit: 2 * matte.sharpLimit,
-                                                  ring: Self.edgeBand(map, relative: frame.relativeDepth, matte: matte))
-                }
-            }
-            // 点中的是人：遮罩里其实是后面背景的那几块（Vision 包进来的空隙）不算他，交给镜头（深度先说了算）
-            let onPerson = Self.focusOnPerson(allPeople: allPeople, focusedByInstance: focusedPerson != nil,
-                                              point: (fx, fy))
-            var people = allPeople
-            if onPerson, let all = allPeople, let subject = focusedPerson ?? person,
-               let holes = Self.backgroundHoles(subject: subject, people: all, depth: map, lens: lens, matte: matte) {
-                focusedPerson = focusedPerson.map { Self.removing(holes, from: $0) }
-                person = person.map { Self.removing(holes, from: $0) }
-                people = Self.removing(holes, from: all)
-            }
-            let personSubject = onPerson ? (focusedPerson ?? person) : nil
-            var objectSubject: FloatMap?
-            // 对焦的那个物体（在整个相机画面上按对焦点选，再裁）。标签图几秒才更新一次：没变就用上次选好的
-            var selected: (mask: FloatMap?, colors: PlanarImage?) = (nil, nil)
-            // 明确选中了某个人时，以人像实例为准；含糊的前景物体分组不能覆盖人物选择。
-            if focusedPerson == nil, let labels = frame.objectLabels {
-                if let k = objectCache, frame.objectRevision != 0, k.revision == frame.objectRevision,
-                   k.point == p, k.crop == c, k.w == map.width, k.h == map.height {
-                    selected = (k.mask, k.colors)
-                } else {
-                    let inst = SubjectMatte.instanceAt(labels, point: p)
-                    selected = (inst?.centerCropped(by: c).resized(width: map.width, height: map.height),
-                                frame.objectColors?.centerCropped(by: c))
-                    objectCache = (frame.objectRevision, p, c, map.width, map.height, selected.mask, selected.colors)
-                }
-            }
-            var objectChanged: [Float]?
-            if var object = selected.mask {
-                if let then = selected.colors, let colors {
-                    let aligned = Self.alignMask(object, maskColors: then, colors: colors,
-                                                 colorsSmall: small(for: then, colors))
-                    object = aligned.mask
-                    objectStale = aligned.changed >= Self.maskStaleFraction
-                    objectChanged = aligned.stale ?? [Float](repeating: 0, count: map.width * map.height)
-                }
-                if let excludedPeople { object = Self.removing(excludedPeople, from: object) }
-                // 细条最宽：整张深度图长边的 1/40（裁切后按原来的像素算，320 宽时 8 像素）
-                let reach = max(2, Int((Float(max(frame.disparity.width, frame.disparity.height)) / 40).rounded()))
-                if let accepted = Self.acceptedObject(object, depth: map, focusDisparity: focusD,
-                                                      norm: max(relativeScale ?? focusD, 1e-3), matte: matte, reach: reach,
-                                                      measured: measuredMask, focusPoint: (fx, fy)) {
-                    objectSubject = accepted
-                    person = Self.merging(accepted, into: person)
-                }
-            }
-            // 点中的人 / 物体：边界由分割说了算，分割外面颜色说了不算（SubjectMatte.colorBlock）。
-            // 遮罩画面变了的地方（人在动）不限制；点中的东西 Vision 认不出来时照旧按颜色补边
-            // 「变了」看的是点中的那个东西自己的遮罩：点中物体时用物体遮罩那一帧到现在哪里变了，不用人像遮罩的。
-            // 以前一律用人像遮罩的：画面里别处有人在动（盒子后面的人挪鼠标）、手抖时强边缘被当成变了，
-            // 盒子顶边外面的限制一帧有一帧没有，后面同色的东西跟着时清时糊
-            var changedSinceMask: [Float]? = personSubject != nil ? maskValid.map { $0.map { 1 - $0 } } : nil
-            if objectSubject != nil, let oc = objectChanged {
-                if var both = changedSinceMask, both.count == oc.count {
-                    for i in 0..<both.count { both[i] = max(both[i], oc[i]) }
-                    changedSinceMask = both
-                } else {
-                    changedSinceMask = oc
-                }
-            }
-            let colorBlock = Self.subjectColorBlock(people: people, personSubject: personSubject, object: objectSubject,
-                                                    width: map.width, height: map.height, matte: matte,
-                                                    keep: changedSinceMask)
-            seeds = SubjectMatte.seeds(depth: map, colors: colors, focusDisparity: focusD, focusPoint: (fx, fy),
-                                       parameters: matte, scale: relativeScale, personMask: person, lens: lens,
-                                       sharpPeople: people.flatMap { Self.sharpPeople($0, depth: map, lens: lens,
-                                                                                      limit: matte.sharpLimit,
-                                                                                      band: matte.band) },
-                                       focusedPersonMask: focusedPerson, colorBlock: colorBlock)
-            // 所有人（不只对焦的那个）：渲染时人身上不做焦外高光提亮
-            seeds?.people = people?.resized(width: map.width, height: map.height)
+                    return (object, objectChanged)
+                })
         }
 
         return FramePlan(lens: lens, focusPoint: (fx, fy), streamFocusPoint: p, focusRecentered: recentered,
@@ -956,15 +874,22 @@ public final class LiveFrameAnalyzer {
         alignMask(mask, maskColors: maskColors, colors: colors).mask
     }
 
-    /// 几帧之前算的遮罩对到这一帧：整幅画面平移了（手抖）就把遮罩跟着挪过去，变了的地方扔掉。
-    /// - Returns: 对齐后的遮罩（和 colors 一样大）；遮罩那块（往外扩一点）里有多少变了（0…1，决定要不要重新分割）；
-    ///   每个像素变了多少（和 colors 一样大，0…1；哪儿都没变时为 nil）
-    static func alignMask(_ mask: FloatMap, maskColors: PlanarImage, colors: PlanarImage,
-                          colorsSmall: PlanarImage? = nil) -> (mask: FloatMap, changed: Float, stale: [Float]?) {
+    /// 预计算的遮罩对齐变换（同一参考帧算出的多张遮罩如 personMask+faceBand、otherInstances+outsideOf 复用一次运动估计）。
+    struct MaskAlignment {
+        let width: Int
+        let height: Int
+        let compareWidth: Int
+        let compareHeight: Int
+        let dx: Float
+        let dy: Float
+        let changedSmall: [Float]
+        let stale: [Float]?
+    }
+
+    /// 估计从 `maskColors` 那一帧到当前帧 `colors` 的整体平移与变化区（长边约 80 像素上计算）。
+    static func estimateMaskAlignment(maskColors: PlanarImage, colors: PlanarImage,
+                                      colorsSmall: PlanarImage? = nil) -> MaskAlignment {
         let w = colors.width, h = colors.height
-        let m = mask.resized(width: w, height: h)
-        // 在很小的尺寸上比（长边约 80）：两张图的分辨率、取样位置不一样，边缘上的细微差别不算「变了」；
-        // 手抖造成的整体平移、一两个像素的错位也不算（长焦手持时一直在抖）。人挥手这种大变化照样看得出来
         let (cw, ch) = compareSize(maskColors)
         let now = colorsSmall.flatMap { $0.width == cw && $0.height == ch ? $0 : nil }
             ?? colors.resized(width: cw, height: ch)
@@ -974,28 +899,51 @@ public final class LiveFrameAnalyzer {
         var dx = r.shift.x * Float(w) / Float(cw), dy = r.shift.y * Float(h) / Float(ch)
         if abs(dx) < 0.25 { dx = 0 }
         if abs(dy) < 0.25 { dy = 0 }
-        let shifted = Self.translated(m, dx: dx, dy: dy)
-        var v = shifted.values
         // 哪儿都没变（画面静止时的常态）：不用放大变化图
-        var stale: [Float]?
-        if r.changed.contains(where: { $0 > 0 }) {
-            let u = FloatMap(width: cw, height: ch, values: r.changed).resized(width: w, height: h).values
+        let stale: [Float]? = r.changed.contains(where: { $0 > 0 })
+            ? FloatMap(width: cw, height: ch, values: r.changed).resized(width: w, height: h).values
+            : nil
+        return MaskAlignment(width: w, height: h, compareWidth: cw, compareHeight: ch,
+                             dx: dx, dy: dy, changedSmall: r.changed, stale: stale)
+    }
+
+    /// 把已估计好的对齐变换应用到一张遮罩上；`computeChanged == false` 时跳过统计变化比例。
+    static func applyMaskAlignment(_ mask: FloatMap, alignment a: MaskAlignment,
+                                   computeChanged: Bool = true) -> (mask: FloatMap, changed: Float, stale: [Float]?) {
+        let w = a.width, h = a.height
+        let m = mask.resized(width: w, height: h)
+        let shifted = Self.translated(m, dx: a.dx, dy: a.dy)
+        var v = shifted.values
+        if let u = a.stale {
             for i in 0..<(w * h) { v[i] *= 1 - u[i] }
-            stale = u
         }
-        // 遮罩那块往外扩 2 个小图像素，里面变了多少
-        let ms = shifted.resized(width: cw, height: ch).values
-        var region: Float = 0, hit: Float = 0
-        for y in 0..<ch {
-            for x in 0..<cw {
-                var inside = false
-                for yy in max(0, y - 2)...min(ch - 1, y + 2) where !inside {
-                    for xx in max(0, x - 2)...min(cw - 1, x + 2) where ms[yy * cw + xx] > 0.5 { inside = true; break }
+        var changedRatio: Float = 0
+        if computeChanged {
+            // 遮罩那块往外扩 2 个小图像素，里面变了多少
+            let cw = a.compareWidth, ch = a.compareHeight
+            let ms = shifted.resized(width: cw, height: ch).values
+            var region: Float = 0, hit: Float = 0
+            for y in 0..<ch {
+                for x in 0..<cw {
+                    var inside = false
+                    for yy in max(0, y - 2)...min(ch - 1, y + 2) where !inside {
+                        for xx in max(0, x - 2)...min(cw - 1, x + 2) where ms[yy * cw + xx] > 0.5 { inside = true; break }
+                    }
+                    if inside { region += 1; hit += a.changedSmall[y * cw + x] }
                 }
-                if inside { region += 1; hit += r.changed[y * cw + x] }
             }
+            changedRatio = region > 0 ? hit / region : 0
         }
-        return (FloatMap(width: w, height: h, values: v), region > 0 ? hit / region : 0, stale)
+        return (FloatMap(width: w, height: h, values: v), changedRatio, a.stale)
+    }
+
+    /// 几帧之前算的遮罩对到这一帧：整幅画面平移了（手抖）就把遮罩跟着挪过去，变了的地方扔掉。
+    /// - Returns: 对齐后的遮罩（和 colors 一样大）；遮罩那块（往外扩一点）里有多少变了（0…1，决定要不要重新分割）；
+    ///   每个像素变了多少（和 colors 一样大，0…1；哪儿都没变时为 nil）
+    static func alignMask(_ mask: FloatMap, maskColors: PlanarImage, colors: PlanarImage,
+                          colorsSmall: PlanarImage? = nil) -> (mask: FloatMap, changed: Float, stale: [Float]?) {
+        let alignment = estimateMaskAlignment(maskColors: maskColors, colors: colors, colorsSmall: colorsSmall)
+        return applyMaskAlignment(mask, alignment: alignment, computeChanged: true)
     }
 
     /// 和算遮罩那一帧的小图比较时用的尺寸（长边约 80）
@@ -1025,6 +973,166 @@ public final class LiveFrameAnalyzer {
         return FloatMap(width: w, height: h, values: out)
     }
 
+    /// 预览与拍照共享的人像实例输入（预览已按裁切和缓存展开并附带懒计算对齐变换，拍照直接使用原图实例）。
+    struct SubjectInstanceInput {
+        let labels: FloatMap
+        let parts: [(label: Int, mask: FloatMap)]
+        let streamPoint: (Float, Float)
+        let alignment: (() -> MaskAlignment?)?
+    }
+
+    /// 预览（`analyze`）与拍照（`stillPlan`）共享的主体裁决与种子生成管线：
+    ///   1. 按人像遮罩修深度边缘（`SegmentEdgeRepair.repair`）并恢复拍照眼镜透射远深度；
+    ///   2. 人像实例过滤与选中 / 深度限制回退；
+    ///   3. 去除人像遮罩包进来的远景空隙（`backgroundHoles`）；
+    ///   4. 未明确选中人像实例时，按深度接受/细化前景物体（`acceptedObject`）；
+    ///   5. 生成 `colorBlock`、主体种子 `SubjectSeeds`、高光排除图与透射清理。
+    static func resolveSubjectAndSeeds(
+        depth map: inout FloatMap,
+        colors: PlanarImage?,
+        focusDisparity focusD: Float,
+        focusPoint: (Float, Float),
+        relativeDepth: Bool,
+        relativeScale: Float?,
+        lens: LensParameters,
+        matte: SubjectMatteParameters,
+        band: Int,
+        person initialPerson: FloatMap?,
+        maskValid: [Float]?,
+        accessories: FloatMap?,
+        transmission: GlassesTransmission?,
+        instances: SubjectInstanceInput?,
+        objectReach: Int,
+        measuredMask: [Float]?,
+        objectFocusPoint: (Float, Float)?,
+        highlightExclusion: FloatMap?,
+        selectObject: () -> (mask: FloatMap, changed: [Float]?)?
+    ) -> SubjectSeeds {
+        var person = initialPerson
+        // 按人像遮罩（所有人）修深度边缘：头发、眼镜用这个人自己的深度，旁边那圈光晕用背景的深度。
+        if let pm = person {
+            map = SegmentEdgeRepair.repair(depth: map, segments: pm, valid: maskValid, band: band,
+                                           untrusted: accessories)
+        }
+        // 拍照眼镜透射：先让镜片内不透明细节沿完整眼镜连接到脸取得近深度，再移除透射背景并写回原始远深度。
+        GlassesResolver.applyTransmissionPostRepair(transmission, person: &person, depth: &map)
+
+        let allPeople = person
+        var focusedPerson: FloatMap?
+        var excludedPeople: FloatMap?
+        // 主体身份归属判定与收小光圈解耦（ƒ4/ƒ8/ƒ16 时不膨胀归属范围；ƒ1.4/ƒ2.8 保持不变）
+        let identityLens = lens.identityReference()
+        // 人像遮罩分不出是谁（画面上挨着的人连成一片），这里只留对焦点上的那一个人；
+        // 别的人不管多远、挨不挨着，都从遮罩里去掉，清晰还是虚化交给深度（镜头）决定
+        if person != nil || instances != nil {
+            var base = person ?? FloatMap(width: map.width, height: map.height)
+            var focusLabel: Int?
+            if let inst = instances {
+                let parts = plausibleInstances(inst.parts, people: person)
+                if person != nil {
+                    focusLabel = focusedInstance(inst.labels, point: inst.streamPoint, cropPoint: focusPoint,
+                                                 parts: parts, depth: map, lens: identityLens,
+                                                 limit: 2 * matte.sharpLimit)
+                }
+                var cachedAlignment: MaskAlignment?
+                var alignmentComputed = false
+                func resolvedAlignment() -> MaskAlignment? {
+                    if !alignmentComputed {
+                        cachedAlignment = inst.alignment?()
+                        alignmentComputed = true
+                    }
+                    return cachedAlignment
+                }
+                if var others = otherInstances(parts, except: focusLabel) {
+                    if let alignment = resolvedAlignment() {
+                        others = applyMaskAlignment(others, alignment: alignment, computeChanged: false).mask
+                    }
+                    excludedPeople = others
+                    base = removing(others, from: base)
+                }
+                // 只留对焦的那个人附近（外加一圈头发、眼镜）：挨着他、但 Vision 没编上号的第 5 个人不跟着清晰
+                if let fl = focusLabel, let part = parts.first(where: { $0.label == fl }) {
+                    var outside = outsideOf(part.mask)
+                    if let alignment = resolvedAlignment() {
+                        outside = applyMaskAlignment(outside, alignment: alignment, computeChanged: false).mask
+                    }
+                    base = removing(outside, from: base)
+                }
+            }
+            if focusLabel != nil {
+                focusedPerson = base
+                person = nil
+            } else {
+                person = depthRestricted(base, depth: map, lens: identityLens, limit: 2 * matte.sharpLimit,
+                                         ring: edgeBand(map, relative: relativeDepth, matte: matte))
+            }
+        }
+        // 点中的是人：遮罩里其实是后面背景的那几块（Vision 包进来的空隙）不算他，交给镜头（深度先说了算）
+        let onPerson = focusOnPerson(allPeople: allPeople, focusedByInstance: focusedPerson != nil, point: focusPoint)
+        var people = allPeople
+        if onPerson, let all = allPeople, let subject = focusedPerson ?? person,
+           let holes = backgroundHoles(subject: subject, people: all, depth: map, lens: identityLens, matte: matte) {
+            focusedPerson = focusedPerson.map { removing(holes, from: $0) }
+            person = person.map { removing(holes, from: $0) }
+            people = removing(holes, from: all)
+        }
+        let personSubject = onPerson ? (focusedPerson ?? person) : nil
+        var objectSubject: FloatMap?
+        var objectChanged: [Float]?
+        // 明确选中了某个人时，以人像实例为准；含糊的前景物体分组不能覆盖人物选择。
+        if focusedPerson == nil, let selected = selectObject() {
+            var object = selected.mask
+            objectChanged = selected.changed
+            if let excludedPeople { object = removing(excludedPeople, from: object) }
+            if let accepted = acceptedObject(object, depth: map, focusDisparity: focusD,
+                                             norm: max(relativeScale ?? focusD, 1e-3), matte: matte,
+                                             reach: objectReach, measured: measuredMask,
+                                             focusPoint: objectFocusPoint) {
+                objectSubject = accepted
+                person = merging(accepted, into: person)
+            }
+        }
+        // 点中的人 / 物体：边界由分割说了算，分割外面颜色说了不算（SubjectMatte.colorBlock）。
+        var changedSinceMask: [Float]? = personSubject != nil ? maskValid.map { $0.map { 1 - $0 } } : nil
+        if objectSubject != nil, let oc = objectChanged {
+            if var both = changedSinceMask, both.count == oc.count {
+                for i in 0..<both.count { both[i] = max(both[i], oc[i]) }
+                changedSinceMask = both
+            } else {
+                changedSinceMask = oc
+            }
+        }
+        let colorBlock = subjectColorBlock(people: people, personSubject: personSubject, object: objectSubject,
+                                           width: map.width, height: map.height, matte: matte,
+                                           keep: changedSinceMask)
+        var seeds: SubjectSeeds? = SubjectMatte.seeds(
+            depth: map, colors: colors, focusDisparity: focusD, focusPoint: focusPoint,
+            parameters: matte, scale: relativeScale, personMask: person, lens: lens,
+            sharpPeople: people.flatMap { sharpPeople($0, depth: map, lens: lens, limit: matte.sharpLimit,
+                                                      band: matte.band) },
+            focusedPersonMask: focusedPerson, colorBlock: colorBlock)
+        // 所有人（不只对焦的那个）：渲染时人身上不做焦外高光提亮
+        seeds?.people = people?.resized(width: map.width, height: map.height)
+        GlassesResolver.applyTransmissionToSeeds(transmission, seeds: &seeds)
+        // 照片的 HDR 增益图说不是光源的过曝亮区（白色表面，HDRHighlights.nonLightMask）：和人一样不提亮
+        if let ex = highlightExclusion, seeds != nil {
+            let p = seeds?.people
+            seeds?.people = HDRHighlights.maxMerge(p, ex.resized(width: map.width, height: map.height))
+        }
+        return seeds!
+    }
+
+    /// 按最终深度图的视差范围切分层中心（模糊半径随视差单调变化，取两端即可）
+    static func computeLayerCenters(map: FloatMap, focusDisparity focusD: Float, lens: LensParameters,
+                                    lowLongSide: Int, perSide: Int) -> [Float] {
+        var dMin = Float.infinity, dMax = -Float.infinity
+        for v in map.values where v.isFinite { dMin = min(dMin, v); dMax = max(dMax, v) }
+        if !dMin.isFinite { dMin = focusD; dMax = focusD }
+        let sMin = min(0, lens.signedBlurRadius(disparity: dMin, imageLongSide: lowLongSide))
+        let sMax = max(0, lens.signedBlurRadius(disparity: dMax, imageLongSide: lowLongSide))
+        return BokehRenderer.layerCenters(sMin: sMin, sMax: sMax, perSide: perSide)
+    }
+
     /// 拍下来的照片：没有时间历史，对焦点直接取中位数。
     ///  - glassesMatte：Apple 拍照时给的眼镜遮罩（和照片对齐、裁好，任意分辨率），优先用它；双摄原始近深度可支持 faceBand 补漏
     ///  - glassesDepth：眼镜那一块单独跑的 AI 深度。眼镜遮罩没收全的镜片按它补上（SubjectMatte.glassesByLocalDepth）
@@ -1050,12 +1158,8 @@ public final class LiveFrameAnalyzer {
                                   relativeScale: relativeScale)
         // 拍照时的焦距（同 analyze）
         if let f = focalLength35mm { lens.scaleForFocalLength(f) }
-        var dMin = Float.infinity, dMax = -Float.infinity
-        for v in map.values where v.isFinite { dMin = min(dMin, v); dMax = max(dMax, v) }
-        if !dMin.isFinite { dMin = focusD; dMax = focusD }
-        let sMin = min(0, lens.signedBlurRadius(disparity: dMin, imageLongSide: lowLongSide))
-        let sMax = max(0, lens.signedBlurRadius(disparity: dMax, imageLongSide: lowLongSide))
-        let centers = BokehRenderer.layerCenters(sMin: sMin, sMax: sMax, perSide: settings.layersPerSide)
+        let centers = computeLayerCenters(map: map, focusDisparity: focusD, lens: lens,
+                                          lowLongSide: lowLongSide, perSide: settings.layersPerSide)
         var matte = settings.matte
         if !relativeDepth { matte.colorGrowth = matte.absoluteColorGrowth }
         var seeds: SubjectSeeds?
@@ -1067,138 +1171,41 @@ public final class LiveFrameAnalyzer {
             var accessories: FloatMap?
             var transmission: GlassesTransmission?
             if let pm = person {
-                // 伸出脸外的眼镜算人：优先 Apple 眼镜遮罩；局部 AI 与有原始近深度证据的眼镜带补漏。
-                // 没有 Apple 遮罩时，沿用眼镜带里离脸不远的软边（同 analyze）。
-                let added: FloatMap?
-                if let gm = glassesMatte {
-                    var fromMatte = SubjectMatte.glassesAccessories(gm, person: pm, width: map.width, height: map.height,
-                                                                    parameters: matte, band: band,
-                                                                    depth: glassesFollowDepth ? map : nil, lens: lens)
-                    // 眼镜遮罩没收全的镜片：按眼镜那一块的 AI 深度补上（只加不减）
-                    if let local = glassesDepth,
-                       let more = SubjectMatte.glassesByLocalDepth(local, glasses: gm, person: pm, width: map.width,
-                                                                   height: map.height, parameters: matte) {
-                        fromMatte = fromMatte.map { SubjectMatte.withAccessories($0, adding: more) } ?? more
-                    }
-                    // Apple 和局部 AI 都会漏掉反光（photo-20261112-173241）。不能因此关闭眼镜带：
-                    // 已确认戴眼镜、对焦在人身上时，只补回双摄原始近深度支持的软人像，避免修边把它填成背景。
-                    // 远背景、填洞值均不能成为补入证据；原有 Apple / AI 接纳与透射规则继续生效。
-                    if fromMatte != nil, glassesFollowDepth, let fb = faceBand,
-                       focusOnPerson(allPeople: pm, focusedByInstance: false, point: focusPoint),
-                       var more = SubjectMatte.accessories(pm, faceBand: fb, depth: map, lens: lens,
-                                                           parameters: matte, band: band) {
-                        let near = lens.sharpDisparityRange(limit: 2 * matte.sharpLimit)
-                        // 小光圈的 CoC 范围会放宽到远背景；近深度证据必须另有与光圈无关的上限。
-                        let maxGap = 0.5 * matte.band * max(lens.relativeScale ?? lens.focusDisparity, 1e-3)
-                        for i in more.values.indices {
-                            let raw = disparity.values[i]
-                            if !raw.isFinite || raw <= 0 || raw < near.low || raw > near.high ||
-                               abs(raw - lens.focusDisparity) > maxGap { more.values[i] = 0 }
-                        }
-                        fromMatte = fromMatte.map { SubjectMatte.withAccessories($0, adding: more) }
-                    }
-                    added = fromMatte
-                } else if let fb = faceBand {
-                    added = SubjectMatte.accessories(pm, faceBand: fb, depth: map, lens: lens, parameters: matte, band: band)
-                } else {
-                    added = nil
-                }
-                if let added {
-                    if let gm = glassesMatte, let c,
-                       focusOnPerson(allPeople: pm, focusedByInstance: false, point: focusPoint) {
-                        transmission = GlassesTransmission.estimate(accepted: added, glasses: gm, person: pm,
-                            rawDepth: disparity, colors: c, lens: lens)
-                    }
-                    person = SubjectMatte.withAccessories(pm, adding: added)
-                    accessories = added
-                }
+                let resolved = GlassesResolver.resolveStill(
+                    person: pm, rawDisparity: disparity, filledDepth: map, colors: c, focusPoint: focusPoint,
+                    lens: lens, matte: matte, band: band, faceBand: faceBand, glassesMatte: glassesMatte,
+                    glassesFollowDepth: glassesFollowDepth, glassesDepth: glassesDepth)
+                person = resolved.person
+                accessories = resolved.accessories
+                transmission = resolved.transmission
             }
-            // 按人像遮罩修深度边缘（同 analyze）
-            if let pm = person {
-                map = SegmentEdgeRepair.repair(depth: map, segments: pm, band: band, untrusted: accessories)
+            let instanceInput = personInstances.map { labels in
+                SubjectInstanceInput(labels: labels,
+                                     parts: instanceMasks(labels, crop: 1, width: map.width, height: map.height),
+                                     streamPoint: focusPoint, alignment: nil)
             }
-            if let t = transmission {
-                // 先让镜片内不透明细节沿完整眼镜连接到脸取得近深度，再移除透射背景。
-                // 提前挖洞会把反光/细镜框切成孤岛，修边回退到原始远深度。
-                person = person.map { removing(t.mask, from: $0) }
-                for i in map.values.indices where t.mask.values[i] > 0 {
-                    map.values[i] = t.disparity.values[i]
-                }
-            }
-            let allPeople = person
-            var focusedPerson: FloatMap?
-            var excludedPeople: FloatMap?
-            // 只留对焦点上的那一个人，别人交给深度决定（同 analyze）
-            if person != nil || personInstances != nil {
-                var base = person ?? FloatMap(width: map.width, height: map.height)
-                var focusLabel: Int?
-                if let labels = personInstances {
-                    let parts = plausibleInstances(instanceMasks(labels, crop: 1, width: map.width, height: map.height),
-                                                   people: person)
-                    if person != nil {
-                        focusLabel = focusedInstance(labels, point: focusPoint, cropPoint: focusPoint, parts: parts,
-                                                     depth: map, lens: lens, limit: 2 * matte.sharpLimit)
-                    }
-                    if let others = otherInstances(parts, except: focusLabel) {
-                        excludedPeople = others
-                        base = removing(others, from: base)
-                    }
-                    if let fl = focusLabel, let part = parts.first(where: { $0.label == fl }) {
-                        base = removing(outsideOf(part.mask), from: base)
-                    }
-                }
-                if focusLabel != nil {
-                    focusedPerson = base
-                    person = nil
-                } else {
-                    person = depthRestricted(base, depth: map, lens: lens, limit: 2 * matte.sharpLimit,
-                                             ring: edgeBand(map, relative: relativeDepth, matte: matte))
-                }
-            }
-            // 点中的是人：遮罩里其实是后面背景的那几块不算他（同 analyze）
-            let onPerson = focusOnPerson(allPeople: allPeople, focusedByInstance: focusedPerson != nil, point: focusPoint)
-            var people = allPeople
-            if onPerson, let all = allPeople, let subject = focusedPerson ?? person,
-               let holes = backgroundHoles(subject: subject, people: all, depth: map, lens: lens, matte: matte) {
-                focusedPerson = focusedPerson.map { removing(holes, from: $0) }
-                person = person.map { removing(holes, from: $0) }
-                people = removing(holes, from: all)
-            }
-            let personSubject = onPerson ? (focusedPerson ?? person) : nil
-            var objectSubject: FloatMap?
-            if focusedPerson == nil, let labels = objectLabels, let inst = SubjectMatte.instanceAt(labels, point: focusPoint) {
-                var object = inst.resized(width: map.width, height: map.height)
-                if let excludedPeople { object = removing(excludedPeople, from: object) }
-                if let accepted = acceptedObject(object, depth: map, focusDisparity: focusD,
-                                                 norm: max(relativeScale ?? focusD, 1e-3), matte: matte,
-                                                 reach: max(2, Int((Float(max(map.width, map.height)) / 40).rounded()))) {
-                    objectSubject = accepted
-                    person = merging(accepted, into: person)
-                }
-            }
-            // 点中的人 / 物体：分割外面颜色说了不算（同 analyze）
-            let colorBlock = subjectColorBlock(people: people, personSubject: personSubject, object: objectSubject,
-                                               width: map.width, height: map.height, matte: matte, keep: nil)
-            seeds = SubjectMatte.seeds(depth: map, colors: c, focusDisparity: focusD, focusPoint: focusPoint,
-                                       parameters: matte, scale: relativeScale, personMask: person, lens: lens,
-                                       sharpPeople: people.flatMap { sharpPeople($0, depth: map, lens: lens,
-                                                                                 limit: matte.sharpLimit,
-                                                                                 band: matte.band) },
-                                       focusedPersonMask: focusedPerson, colorBlock: colorBlock)
-            // 所有人：人身上不做焦外高光提亮（同 analyze）
-            seeds?.people = people?.resized(width: map.width, height: map.height)
-            if let t = transmission, var s = seeds {
-                s.person = s.person.map { removing(t.mask, from: $0) }
-                s.extra = s.extra.map { removing(t.mask, from: $0) }
-                s.connect = s.connect.map { removing(t.mask, from: $0) }
-                s.transmission = t
-                seeds = s
-            }
-            // 照片的 HDR 增益图说不是光源的过曝亮区（白色表面，HDRHighlights.nonLightMask）：和人一样不提亮
-            if let ex = highlightExclusion, seeds != nil {
-                let people = seeds?.people
-                seeds?.people = HDRHighlights.maxMerge(people, ex.resized(width: map.width, height: map.height))
-            }
+            let mapW = map.width, mapH = map.height
+            // 4× 长焦拍照未做系统滤波（raw disparity 含 ≥ 5% 无效洞）：和实时预览一样传 measuredMask，
+            // 让 acceptedObject / refineObject 能剥离和主体并成一个物体但实测在后面的邻居，同时保留补洞面（如盒子顶面）
+            var holes = 0
+            for v in disparity.values where !(v.isFinite && v > 0) { holes += 1 }
+            let holeFraction = Float(holes) / Float(max(1, disparity.values.count))
+            let measuredMask: [Float]? = holeFraction >= DepthHistory.defaultActivateHoles && holes < disparity.values.count
+                ? disparity.values.map { $0.isFinite && $0 > 0 ? 1 : 0 }
+                : nil
+            let objectReach = max(2, Int((Float(max(mapW, mapH)) / 40).rounded()))
+            seeds = resolveSubjectAndSeeds(
+                depth: &map, colors: c, focusDisparity: focusD, focusPoint: focusPoint,
+                relativeDepth: relativeDepth, relativeScale: relativeScale, lens: lens, matte: matte,
+                band: band, person: person, maskValid: nil, accessories: accessories, transmission: transmission,
+                instances: instanceInput, objectReach: objectReach, measuredMask: measuredMask,
+                objectFocusPoint: measuredMask != nil ? focusPoint : nil,
+                highlightExclusion: highlightExclusion,
+                selectObject: {
+                    guard let labels = objectLabels,
+                          let inst = SubjectMatte.instanceAt(labels, point: focusPoint) else { return nil }
+                    return (inst.resized(width: mapW, height: mapH), nil)
+                })
         }
         return FramePlan(lens: lens, focusPoint: focusPoint, streamFocusPoint: focusPoint, focusRecentered: false,
                          focusDisparity: focusD, focusDistance: relativeDepth ? nil : 1 / max(focusD, 1e-3),

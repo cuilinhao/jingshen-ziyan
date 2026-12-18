@@ -86,4 +86,125 @@ final class MergedObjectTests: XCTestCase {
         XCTAssertEqual(LiveFrameAnalyzer.plausibleInstances([(1, huge), (2, hand), (3, elsewhere)], people: nil)
             .map { $0.label }, [2, 3])
     }
+
+    /// 4× 长焦未滤波拍照（raw disparity 有 ≥ 5% 无效洞）：stillPlan 应传 measuredMask，
+    /// 把并进盒子物体里的实测远景邻居（袖子/衣服/手）剥掉，而没有洞的滤波深度保持原逻辑
+    func testStillPlanUnfilteredDisparityDropsMergedNeighbour() throws {
+        let s = Self.scene()
+        let w = Self.w, h = Self.h
+        // 顶部留 ~10% NaN 洞，模拟 4× 未滤波双摄原始视差图（盒子/袖子/衣服/手区域均有实测深度）
+        var raw = s.depth.values
+        for y in 0..<6 { for x in 0..<w { raw[y * w + x] = .nan } }
+        let rawMap = FloatMap(width: w, height: h, values: raw)
+        let img = PlanarImage(width: w, height: h)
+        var settings = LiveFrameAnalyzer.Settings()
+        settings.matte.objectDepthAgreement = 0.6
+
+        let planUnfiltered = LiveFrameAnalyzer.stillPlan(
+            disparity: rawMap, relativeDepth: true, colors: img, fNumber: 2.8,
+            focusPoint: (0.62, 0.5), personMask: nil, outputLongSide: 480,
+            settings: settings, objectLabels: s.object, focalLength35mm: 100)
+        let personSeed = try XCTUnwrap(planUnfiltered.seeds?.person)
+        XCTAssertGreaterThan(personSeed[50, 30], 0.5, "对焦盒子应被物体遮罩保住")
+        XCTAssertEqual(personSeed[30, 35], 0, "实测在后面的袖子应被剥离")
+        XCTAssertEqual(personSeed[18, 53], 0, "隔着袖子的手应被剥离")
+
+        // 无洞（系统滤波深度）：不启用 measuredMask，物体整体一致率不足 60% 被拒（保持原行为）
+        let planFiltered = LiveFrameAnalyzer.stillPlan(
+            disparity: s.depth, relativeDepth: true, colors: img, fNumber: 2.8,
+            focusPoint: (0.62, 0.5), personMask: nil, outputLongSide: 480,
+            settings: settings, objectLabels: s.object, focalLength35mm: 100)
+        XCTAssertNil(planFiltered.seeds?.person)
+    }
+
+    /// 单目 AI 深度不随变焦倍率放缩焦距（保持 nil / 1× 标定），硬件深度按 1× = 24mm 换算
+    func testEffectiveFocalLengthForMonocularDepth() {
+        XCTAssertNil(LensParameters.effectiveFocalLength35mm(zoom: 0.5, isMonocular: true))
+        XCTAssertNil(LensParameters.effectiveFocalLength35mm(zoom: 2.0, isMonocular: true))
+        XCTAssertEqual(LensParameters.effectiveFocalLength35mm(zoom: 1.0, isMonocular: false), 24)
+        XCTAssertEqual(LensParameters.effectiveFocalLength35mm(zoom: 4.0, isMonocular: false), 96)
+    }
+
+    /// LivePreviewPipeline.Frame 正确透传 personInstanceColors 与 personInstanceRevision，
+    /// 使旧一帧的人像实例标签随画面整体平移对齐到当前帧（避免漏掉贴着对焦者的旁人边缘）
+    func testLivePreviewPipelineForwardsPersonInstanceColors() {
+        let w = 80, h = 60
+        let makeImg = { (dx: Int) -> PlanarImage in
+            var r = [Float](repeating: 0.15, count: w * h)
+            var g = [Float](repeating: 0.15, count: w * h)
+            var b = [Float](repeating: 0.15, count: w * h)
+            for y in 10..<50 {
+                for x in 0..<w {
+                    let sx = x - dx
+                    if sx >= 18 && sx < 36 { r[y * w + x] = 0.85; g[y * w + x] = 0.25 }
+                    if sx >= 36 && sx < 52 { b[y * w + x] = 0.85; g[y * w + x] = 0.70 }
+                }
+            }
+            return PlanarImage(width: w, height: h, r: r, g: g, b: b)
+        }
+        let prevImg = makeImg(0)
+        let curImg = makeImg(-2) // 画面整体左移 2 像素（在 shiftRadius = 3 范围内）
+        var d = [Float](repeating: 0.1, count: w * h)
+        var person = [Float](repeating: 0, count: w * h)
+        var inst = [Float](repeating: 0, count: w * h)
+        for y in 10..<50 {
+            // 当前帧：1 号 [16, 34)（对焦），2 号 [34, 50)（紧挨着但在后面）
+            for x in 16..<34 { d[y * w + x] = 0.60; person[y * w + x] = 1 }
+            for x in 34..<50 { d[y * w + x] = 0.25; person[y * w + x] = 1 }
+            // 上一帧人像实例：1 号 [18, 36)，2 号 [36, 52)
+            for x in 18..<36 { inst[y * w + x] = 1 }
+            for x in 36..<52 { inst[y * w + x] = 2 }
+        }
+        let dMap = FloatMap(width: w, height: h, values: d)
+        let pMap = FloatMap(width: w, height: h, values: person)
+        let iMap = FloatMap(width: w, height: h, values: inst)
+
+        // 不传 personInstanceColors：2 号停在 [36, 52)，x = 35 漏在 1 号里
+        let withoutColors = LivePreviewPipeline()
+        _ = withoutColors.process(LivePreviewPipeline.Frame(
+            image: curImg, disparity: dMap, relativeDepth: false, crop: 1, fNumber: 1.4,
+            focusPoint: (0.30, 0.5), focusTapped: true, time: 0, personMask: pMap, personMaskColors: curImg,
+            personInstances: iMap, focalLength35mm: 24))
+        XCTAssertGreaterThan(withoutColors.lastPlan?.seeds?.person?[35, 30] ?? 0, 0.5)
+
+        // 传入 personInstanceColors + revision：2 号左移 2 像素到 [34, 50)，x = 35 被正确剔除
+        let withColors = LivePreviewPipeline()
+        _ = withColors.process(LivePreviewPipeline.Frame(
+            image: curImg, disparity: dMap, relativeDepth: false, crop: 1, fNumber: 1.4,
+            focusPoint: (0.30, 0.5), focusTapped: true, time: 0, personMask: pMap, personMaskColors: curImg,
+            personInstances: iMap, personInstanceColors: prevImg, personInstanceRevision: 1, focalLength35mm: 24))
+        XCTAssertEqual(withColors.lastPlan?.seeds?.person?[35, 30] ?? 1, 0, accuracy: 0.05)
+    }
+
+    /// 主体归属与收小光圈解耦：把光圈收到 ƒ8 / ƒ16 时，人像遮罩里的远景空隙与身后旁人的归属判定仍与 ƒ2.8 一致
+    func testIdentityLensKeepsSubjectMembershipStableAtSmallAperture() {
+        let w = 80, h = 60
+        var d = [Float](repeating: 0.20, count: w * h)
+        var person = [Float](repeating: 0, count: w * h)
+        // 人物主体（对焦面 0.80），中间包着一块下巴/叉腰空隙（背景深度 0.20，大小 10×10）
+        for y in 8..<52 {
+            for x in 15..<65 {
+                person[y * w + x] = 1
+                d[y * w + x] = 0.80
+            }
+        }
+        for y in 25..<35 {
+            for x in 35..<45 {
+                d[y * w + x] = 0.20
+            }
+        }
+        let img = PlanarImage(width: w, height: h)
+        let dMap = FloatMap(width: w, height: h, values: d)
+        let pMap = FloatMap(width: w, height: h, values: person)
+        let planF28 = LiveFrameAnalyzer.stillPlan(
+            disparity: dMap, relativeDepth: false, colors: img, fNumber: 2.8,
+            focusPoint: (0.30, 0.5), personMask: pMap, outputLongSide: 480,
+            settings: LiveFrameAnalyzer.Settings(), focalLength35mm: 24)
+        let planF16 = LiveFrameAnalyzer.stillPlan(
+            disparity: dMap, relativeDepth: false, colors: img, fNumber: 16.0,
+            focusPoint: (0.30, 0.5), personMask: pMap, outputLongSide: 480,
+            settings: LiveFrameAnalyzer.Settings(), focalLength35mm: 24)
+        XCTAssertEqual(planF28.seeds?.person?[40, 30] ?? 1, 0, accuracy: 1e-4, "ƒ2.8 应挖掉空隙")
+        XCTAssertEqual(planF16.seeds?.person?[40, 30] ?? 1, 0, accuracy: 1e-4, "ƒ16 不应因光圈收小把背景空隙重新吃进主体")
+    }
 }

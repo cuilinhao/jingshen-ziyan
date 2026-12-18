@@ -109,6 +109,8 @@ func readPPMBytes(_ path: String) throws -> (bytes: [UInt8], width: Int, height:
 //               "fl": 画面的 35mm 等效焦距（毫米，含裁切；4× 长焦是 100），不填 = 按 1× 的标定,
 //               "lock": 锁定对焦（点按后 0.4 秒固定对焦距离）,
 //               "people": 人像实例标签图.pfm 或 ""（调试录制里的 people_NNNN.pfm，0 = 不是人，1…N = 各个人）,
+//               "peopleimg": 算人像实例那一帧的画面.ppm 或 ""（调试录制里的 people_NNNN_img.ppm）,
+//               "peoplerev": 人像实例标签图版本号（可选，没变时复用上次拆分结果）,
 //               "faces": 眼镜带.pfm 或 ""（调试录制里的 faces_NNNN.pfm，和人像遮罩同一帧，FaceBand）}
 // 和 App 的 DepthCameraController 走同一个 LivePreviewPipeline。每帧输出一行 JSON（对焦、耗时）
 if args.first == "--live" {
@@ -163,6 +165,15 @@ if args.first == "--live" {
         }
         let peoplePath = job["people"] as? String ?? ""
         let people = peoplePath.isEmpty ? nil : try readPFM(peoplePath)
+        let peopleImgPath = job["peopleimg"] as? String ?? ""
+        var peopleColors: PlanarImage?
+        if !peopleImgPath.isEmpty {
+            let m = try readPPMBytes(peopleImgPath)
+            peopleColors = m.bytes.withUnsafeBytes { raw in
+                PlanarImage.cameraFrame(interleaved8: raw.baseAddress!, width: m.width, height: m.height,
+                                        bytesPerRow: m.width * 3, layout: .rgb, longSide: max(m.width, m.height), crop: 1)
+            }
+        }
         let facesPath = job["faces"] as? String ?? ""
         let faceBand = facesPath.isEmpty ? nil : try readPFM(facesPath)
         let input = LivePreviewPipeline.Frame(
@@ -172,7 +183,8 @@ if args.first == "--live" {
             focusTapped: job["tap"] as? Bool ?? false, time: job["t"] as? Double ?? 0, personMask: mask,
             personMaskColors: maskColors, depthAge: job["age"] as? Int ?? 0,
             objectLabels: objects, objectColors: objectColors, objectRevision: job["objrev"] as? Int ?? 0,
-            personInstances: people,
+            personInstances: people, personInstanceColors: peopleColors,
+            personInstanceRevision: job["peoplerev"] as? Int ?? 0,
             focalLength35mm: (job["fl"] as? Double).map { Float($0) }, focusLocked: job["lock"] as? Bool ?? false,
             faceBand: faceBand)
         let dbg = job["dbg"] as? String ?? ""
