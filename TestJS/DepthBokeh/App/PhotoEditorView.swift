@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import BokehCamera
@@ -19,6 +20,9 @@ struct PhotoEditorView: View {
     @State private var markerID = 0
     /// 点完 1.5 秒后对焦框变淡（不消失），不挡着看虚化效果
     @State private var markerDimmed = false
+    /// 仅改变查看范围。光圈变化、预览升级到全分辨率时保持当前视野。
+    @State private var zoom = PhotoZoom()
+    @GestureState private var liveZoom: PhotoZoom?
     @State private var hasTapped = false
     /// 光圈拨到「关闭」以前的那一档（关闭时点照片，回到这一档）
     @State private var lastOnIndex: Int
@@ -131,18 +135,27 @@ struct PhotoEditorView: View {
         GeometryReader { geo in
             ZStack {
                 if let img = shownImage {
+                    let fit = AVMakeRect(aspectRatio: img.size, insideRect: CGRect(origin: .zero, size: geo.size))
+                    let rect = (liveZoom ?? zoom).frame(fitting: fit, in: geo.size)
                     Image(uiImage: img)
                         .resizable()
-                        .scaledToFit()
-                    if let marker, !depthOff,
-                       let p = ImageGeometry.containerPoint(marker, imageSize: img.size, container: geo.size) {
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .contentShape(Rectangle())
+                        .gesture(zoomGesture(fitting: fit, in: geo.size))
+                        .simultaneousGesture(SpatialTapGesture().onEnded { value in
+                            handleTap(at: value.location, in: rect)
+                        })
+                    if let marker, !depthOff {
                         // 先 transition 再 position：缩放以框自己为中心，不是以整个照片区为中心
                         FocusMarker()
                             .opacity(markerDimmed ? 0.5 : 1)
                             .transition(.asymmetric(insertion: .scale(scale: 1.4).combined(with: .opacity),
                                                     removal: .identity))
                             .id(markerID)
-                            .position(p)
+                            .position(x: rect.minX + marker.x * rect.width,
+                                      y: rect.minY + marker.y * rect.height)
                             .allowsHitTesting(false)
                     }
                 } else {
@@ -150,10 +163,7 @@ struct PhotoEditorView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .contentShape(Rectangle())
-            .gesture(SpatialTapGesture().onEnded { value in
-                handleTap(at: value.location, in: geo.size)
-            })
+            .clipped()
             .overlay(alignment: .top) {
                 if noticeShown, let notice = editor.photo.notice {
                     Label(notice, systemImage: "exclamationmark.circle")
@@ -197,9 +207,29 @@ struct PhotoEditorView: View {
 
     private var depthOff: Bool { stopIndex == ApertureDial.offIndex }
 
-    private func handleTap(at location: CGPoint, in container: CGSize) {
-        guard let img = shownImage,
-              let p = ImageGeometry.normalizedPoint(location, imageSize: img.size, container: container) else { return }
+    private func zoomGesture(fitting fit: CGRect, in size: CGSize) -> some Gesture {
+        MagnifyGesture().exclusively(before: DragGesture())
+            .map { gesture in
+                switch gesture {
+                case .first(let pinch):
+                    zoom.magnified(by: pinch.magnification, around: pinch.startLocation, in: size)
+                case .second(let drag):
+                    zoom.offsetBy(drag.translation)
+                }
+            }
+            .updating($liveZoom) { value, state, _ in state = value }
+            .onEnded { value in
+                // 只记录实际能看到的位移，下次反向拖动不必先消耗越界距离。
+                let rect = value.frame(fitting: fit, in: size)
+                zoom = PhotoZoom(scale: value.scale, offset: CGSize(width: rect.midX - fit.midX,
+                                                                   height: rect.midY - fit.midY))
+            }
+    }
+
+    private func handleTap(at location: CGPoint, in rect: CGRect) {
+        guard let img = shownImage, rect.contains(location) else { return }
+        // 图片和对焦框共用同一个显示矩形，点按时先还原到图片坐标，再处理拍摄方向。
+        let p = CGPoint(x: (location.x - rect.minX) / rect.width, y: (location.y - rect.minY) / rect.height)
         focus = ImageBridge.rawPoint(fromDisplayed: p, orientation: img.imageOrientation)
         withAnimation(.easeOut(duration: 0.2)) { hasTapped = true }
         saved = false
@@ -394,13 +424,31 @@ struct ApertureDial: View {
     }
 }
 
-extension ImageGeometry {
-    /// normalizedPoint 的逆变换：显示出来的图片里的归一化坐标 → 容器里的位置
-    static func containerPoint(_ p: CGPoint, imageSize: CGSize, container: CGSize) -> CGPoint? {
-        guard imageSize.width > 0, imageSize.height > 0 else { return nil }
-        let scale = min(container.width / imageSize.width, container.height / imageSize.height)
-        let w = imageSize.width * scale, h = imageSize.height * scale
-        let x0 = (container.width - w) / 2, y0 = (container.height - h) / 2
-        return CGPoint(x: x0 + p.x * w, y: y0 + p.y * h)
+/// 1 倍为整张照片居中显示。缩放以双指中心为基准，拖动仅限图片超出可视区的方向。
+private struct PhotoZoom {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    func magnified(by factor: CGFloat, around point: CGPoint, in size: CGSize) -> PhotoZoom {
+        let next = min(6, max(1, scale * factor))
+        let ratio = next / scale
+        let dx = point.x - size.width / 2
+        let dy = point.y - size.height / 2
+        return PhotoZoom(scale: next, offset: CGSize(width: dx + (offset.width - dx) * ratio,
+                                                     height: dy + (offset.height - dy) * ratio))
+    }
+
+    func offsetBy(_ translation: CGSize) -> PhotoZoom {
+        PhotoZoom(scale: scale, offset: CGSize(width: offset.width + translation.width,
+                                               height: offset.height + translation.height))
+    }
+
+    func frame(fitting fit: CGRect, in size: CGSize) -> CGRect {
+        let width = fit.width * scale, height = fit.height * scale
+        let limitX = max(0, (width - size.width) / 2)
+        let limitY = max(0, (height - size.height) / 2)
+        return CGRect(x: fit.midX - width / 2 + min(limitX, max(-limitX, offset.width)),
+                      y: fit.midY - height / 2 + min(limitY, max(-limitY, offset.height)),
+                      width: width, height: height)
     }
 }
