@@ -35,7 +35,9 @@ public enum HairMatte {
         let erodeR = max(2, Int((Float(longSide) * 0.012).rounded()))
         let dilateR = max(6, Int((Float(longSide) * 0.025).rounded()))
 
-        let fgRaw = union.map { $0 > 0.92 ? Float(1) : 0 }
+        // 仅以 Vision 人像内部作为确定前景（1.0），MODNet 额外召回的区域（伸出辫子、飘丝，或潜在误检的暗墙/笔记本）
+        // 统一放进未知过渡带（0.5）交给 ViTMatte 精细区分，既完整保住细发丝，又避免把大块误检锁死为确定前景。
+        let fgRaw = pm.map { $0 > 0.92 ? Float(1) : 0 }
         var fg = erodeBinary(fgRaw, width: w, height: h, radius: erodeR)
         var fgCount = 0
         for v in fg where v > 0.5 { fgCount += 1 }
@@ -103,6 +105,17 @@ public enum HairMatte {
         let depthUp = SubjectMatte.sampleAt(depth, width: w, height: h)
         let peopleUp = SubjectMatte.sampleAt(allPeople, width: w, height: h)
         let focusedUp = focusedPerson.map { SubjectMatte.sampleAt($0, width: w, height: h) }
+
+        // 异常熔断：若发丝模型输出泛滥（例如硬件 FP16 异常把整张背景都判成高 alpha），拒绝接管深度，避免锁死景深调节
+        var personCount = 0
+        var matteHighCount = 0
+        for i in 0..<n {
+            if peopleUp[i] > 0.5 { personCount += 1 }
+            if alpha[i] > 0.04 { matteHighCount += 1 }
+        }
+        if personCount * 4 < n * 3 && matteHighCount * 100 > n * 92 {
+            return nil
+        }
 
         // 把深度图上的 edgeBand 换算到发丝遮罩分辨率，向内腐蚀出深度可靠的人物内部
         let scaleBand = Float(max(w, h)) / Float(max(1, max(depth.width, depth.height)))

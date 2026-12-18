@@ -383,8 +383,11 @@ public final class DepthCameraController: NSObject, ObservableObject, @unchecked
         let loadDepthModel = DepthModelStore.shared.isAvailableOffline
         DispatchQueue.global(qos: .userInitiated).async {
             PersonSegmenter.warmUpPhotoModels()
-            HairMatteEstimator.shared.prepare()
             if loadDepthModel { DepthModelStore.shared.prepare() }
+            // 错峰启动发丝模型 ANE 预热，避免首启与深度模型抢占编译资源
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                HairMatteEstimator.shared.prepare()
+            }
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:

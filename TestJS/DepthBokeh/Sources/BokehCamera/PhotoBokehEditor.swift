@@ -202,12 +202,15 @@ public final class PhotoBokehEditor: ObservableObject, @unchecked Sendable {
             lock.unlock()
 
             let t0 = CACurrentMediaTime()
-            let (ui, focusD) = render(fNumber: p.fNumber, focus: p.focus,
-                                      lockedFocus: p.useLock ? photo.lockedFocusDisparity : nil,
-                                      fullResolution: p.fullResolution)
+            let res = render(fNumber: p.fNumber, focus: p.focus,
+                             lockedFocus: p.useLock ? photo.lockedFocusDisparity : nil,
+                             fullResolution: p.fullResolution)
+            let ui = res.image, focusD = res.focusDisparity
             let ms = (CACurrentMediaTime() - t0) * 1000
             let tier = p.fullResolution ? "全分辨率" : "交互预览"
-            print(String(format: "[Photo] 编辑器渲染（%@） %.0fms", tier, ms))
+            print(String(format: "[Photo] 编辑器渲染（%@）ƒ%.1f 对焦(%.2f,%.2f) d=%.3f 层=%d hair=%d %.0fms",
+                         tier, p.fNumber, Double(p.focus.x), Double(p.focus.y), focusD, res.layers,
+                         res.hasHair ? 1 : 0, ms))
 
             var callbacks: [(UIImage?) -> Void] = []
             var matchesLatest = true
@@ -252,7 +255,7 @@ public final class PhotoBokehEditor: ObservableObject, @unchecked Sendable {
 
     /// queue
     private func render(fNumber: Float, focus: CGPoint, lockedFocus: Float?,
-                        fullResolution: Bool) -> (UIImage?, Float) {
+                        fullResolution: Bool) -> (image: UIImage?, focusDisparity: Float, layers: Int, hasHair: Bool) {
         let img = renderImage(fullResolution: fullResolution)
         var settings = LiveFrameAnalyzer.Settings()
         settings.blurDownscale = blurDownscale
@@ -277,8 +280,12 @@ public final class PhotoBokehEditor: ObservableObject, @unchecked Sendable {
                                                glassesFollowDepth: photo.glassesFollowDepth,
                                                glassesDepth: photo.glassesDepth,
                                                hairMatte: photo.hairMatte)
-        if let ui = renderOnGPU(plan, image: img, fullResolution: fullResolution) { return (ui, plan.focusDisparity) }
-        return (renderOnCPU(plan, image: img), plan.focusDisparity)
+        let layers = plan.layerCenters.count
+        let hasHair = plan.seeds?.hair != nil
+        if let ui = renderOnGPU(plan, image: img, fullResolution: fullResolution) {
+            return (ui, plan.focusDisparity, layers, hasHair)
+        }
+        return (renderOnCPU(plan, image: img), plan.focusDisparity, layers, hasHair)
     }
 
     private func target(for image: PlanarImage, fullResolution: Bool, gpu: MetalBokehRenderer) -> RenderTarget? {

@@ -3,7 +3,8 @@ import XCTest
 
 final class HairMatteTests: XCTestCase {
 
-    /// 三分图构建：MODNet 覆盖到 Vision 漏掉的伸出辫子时，辫子核心进入明确前景/未知带，远处背景保持 0。
+    /// 三分图构建：Vision 头部内部进入明确前景（1.0），MODNet 额外覆盖到的伸出辫子进入未知带（0.5）交给 ViTMatte 精细判定
+    /// （避免 MODNet 误检的大块暗墙/物体被强行锁成明确前景），远处背景保持 0。
     func testTrimapBuilderUnionsCoarseAndPerson() {
         let w = 160, h = 120
         var person = FloatMap(width: w, height: h)
@@ -23,8 +24,8 @@ final class HairMatteTests: XCTestCase {
             }
         }
         let tri = HairMatte.buildTrimap(coarseMatte: coarse, personMask: person)
-        XCTAssertEqual(tri[80, 60], 1.0, "头部中心应为明确前景")
-        XCTAssertEqual(tri[42, 60], 1.0, "辫子实心内部应为明确前景")
+        XCTAssertEqual(tri[80, 60], 1.0, "Vision 头部中心应为明确前景（1.0）")
+        XCTAssertEqual(tri[42, 60], 0.5, "MODNet 额外覆盖的辫子应落入未知带（0.5），由 ViTMatte 精细区分")
         XCTAssertEqual(tri[28, 60], 0.5, "辫子外缘应为未知带（0.5）")
         XCTAssertEqual(tri[4, 4], 0.0, "远处背景应为明确背景（0.0）")
     }
@@ -208,5 +209,17 @@ final class HairMatteTests: XCTestCase {
         HairMatte.apply(disparity: &dArr, matte: &mArr, width: w, height: h, hair: hr, lens: lens, normScale: 1.0)
         XCTAssertEqual(dArr[10 * w + 10], 2.0, accuracy: 1e-5, "更近的前景遮挡物不能被发丝深度覆盖")
         XCTAssertEqual(dArr[10 * w + 50], 1.0, accuracy: 1e-5, "背景上的发丝应被拉到 1.0")
+    }
+
+    /// 异常泛滥熔断：当人像占比正常而模型输出异常覆盖几乎整张画面时，自动熔断返回 nil，避免锁死景深。
+    func testFloodedMatteIsRejected() {
+        let w = 100, h = 100
+        let depth = FloatMap(width: w, height: h, repeating: 0.25)
+        var person = FloatMap(width: w, height: h)
+        for y in 30..<70 { for x in 30..<70 { person[x, y] = 1.0 } }
+        let flooded = FloatMap(width: w, height: h, repeating: 0.95)
+        let ref = HairMatte.prepare(matte: flooded, depth: depth, allPeople: person,
+                                    focusedPerson: person, focusDisparity: 1.0, edgeBand: 2)
+        XCTAssertNil(ref, "发丝模型异常覆盖全图时必须熔断返回 nil")
     }
 }

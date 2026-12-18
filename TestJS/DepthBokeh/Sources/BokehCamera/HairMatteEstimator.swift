@@ -16,8 +16,9 @@ import BokehCore
 ///  3. 把转正后的原图（768×768 边缘补齐）与三分图送入 `ViTMatteSmallW8`，得到发丝级高分辨率 alpha 遮罩；
 ///  4. 裁出有效画面区域，按同一旋转转回传感器像素方向返回。
 ///
-/// 加载策略与 `DepthModelStore` 一致：先用 `.cpuAndGPU`（约 0.5 秒就绪）保证第一张拍照立即可用，
-/// 同时在独立队列预编译 `.all`（神经网络引擎），就绪后无缝切换。
+/// 加载策略：仅在后台低优先级队列预编译 `.all`（神经网络引擎，单次推理 ~250ms；`.cpuAndGPU` 走 MPSGraph 推理
+/// 超过 10 秒且首启竞争编译资源），首次装机编译期间不阻塞快门（未就绪时当张跳过，下一张即生效），系统缓存后再次启动
+/// 仅需 1–2 秒。
 final class HairMatteEstimator: @unchecked Sendable {
 
     static let shared = HairMatteEstimator()
@@ -41,11 +42,9 @@ final class HairMatteEstimator: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let inferLock = NSLock()
-    private let loadQueue = DispatchQueue(label: "depthbokeh.hairmatte.load", qos: .userInitiated)
     private let aneQueue = DispatchQueue(label: "depthbokeh.hairmatte.ane", qos: .utility)
 
     private var models: LoadedModels?
-    private var usingNeuralEngine = false
     private var prepareStarted = false
 
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
@@ -55,7 +54,7 @@ final class HairMatteEstimator: @unchecked Sendable {
 
     private init() {}
 
-    /// 后台预热：启动相机时调用，提前把 GPU 版和神经网络引擎版都准备好。重复调用安全。
+    /// 后台预热：启动相机时调用，在低优先级队列预编译神经网络引擎版（重复调用安全，不阻塞拍照）。
     func prepare() {
         stateLock.lock()
         guard !prepareStarted else { stateLock.unlock(); return }
@@ -66,19 +65,26 @@ final class HairMatteEstimator: @unchecked Sendable {
             print("[HairMatte] 未找到本地模型 \(Self.modnetName) / \(Self.vitmatteName)")
             return
         }
-        aneQueue.async { self.loadPair(urls: urls, neuralEngine: true) }
-        loadQueue.async { self.loadPair(urls: urls, neuralEngine: false) }
+        aneQueue.async { self.loadNeuralEnginePair(urls: urls) }
     }
 
-    /// 估计静态照片的发丝级人像遮罩（传感器像素方向，0…1）；模型不可用或推理失败返回 nil。
+    /// 估计静态照片的发丝级人像遮罩（传感器像素方向，0…1）；模型未就绪、推理失败或输出异常时返回 nil（绝不阻塞快门）。
     func estimate(cgImage: CGImage, orientation: CGImagePropertyOrientation,
                   personMask: FloatMap) -> FloatMap? {
         guard personMask.values.contains(where: { $0 > 0.5 }) else { return nil }
-        guard let m = activeModelsOrLoadSync() else { return nil }
+        stateLock.lock()
+        let active = models
+        stateLock.unlock()
+        guard let m = active else {
+            prepare()
+            print("[HairMatte] 神经网络引擎版尚在后台预热，本次跳过发丝抠图")
+            return nil
+        }
 
         inferLock.lock()
         defer { inferLock.unlock() }
 
+        let t0 = Date()
         let turns = CameraImageOrientation.quarterTurns(for: orientation)
         let rotation = [CGImagePropertyOrientation.up, .right, .down, .left][turns]
         let source = CIImage(cgImage: cgImage)
@@ -107,6 +113,28 @@ final class HairMatteEstimator: @unchecked Sendable {
         guard let vitRaw = runViTMatte(m, imageBuffer: vitIn.buffer, trimap: trimapArray) else { return nil }
         let alphaCrop = Self.crop(vitRaw, width: m.vitSize, height: m.vitSize, rect: vr)
 
+        // 输出自检与诊断日志：防止芯片 FP16 异常导致全图泛滥覆盖、锁死景深调节
+        let n = max(1, alphaCrop.values.count)
+        var gt04 = 0, gt50 = 0
+        var aMin: Float = 1, aMax: Float = 0
+        for v in alphaCrop.values {
+            if v > 0.04 { gt04 += 1 }
+            if v > 0.50 { gt50 += 1 }
+            if v < aMin { aMin = v }
+            if v > aMax { aMax = v }
+        }
+        let visionFrac = Float(personAtVit.values.reduce(0) { $0 + ($1 > 0.5 ? 1 : 0) }) / Float(n)
+        let modFrac = Float(coarseAtVit.values.reduce(0) { $0 + ($1 > 0.5 ? 1 : 0) }) / Float(n)
+        let vit04Frac = Float(gt04) / Float(n)
+        let vit50Frac = Float(gt50) / Float(n)
+        let ms = Date().timeIntervalSince(t0) * 1000
+        print(String(format: "[HairMatte] vision=%.1f%% mod=%.1f%% vit(>0.04=%.1f%% >0.5=%.1f%% min=%.2f max=%.2f) %.0fms",
+                     visionFrac * 100, modFrac * 100, vit04Frac * 100, vit50Frac * 100, aMin, aMax, ms))
+        if aMax < 0.05 || (visionFrac < 0.75 && (vit04Frac > 0.92 || aMin > 0.15)) {
+            print("[HairMatte] 输出分布异常（已熔断跳过，避免影响景深调节）")
+            return nil
+        }
+
         // 4. 按同一旋转转回传感器像素方向
         return CameraImageOrientation.sensorMap(alphaCrop.values, width: alphaCrop.width,
                                                 height: alphaCrop.height, orientation: rotation)
@@ -128,39 +156,23 @@ final class HairMatteEstimator: @unchecked Sendable {
         return (mod, vit)
     }
 
-    private func activeModelsOrLoadSync() -> LoadedModels? {
-        stateLock.lock()
-        let current = models
-        stateLock.unlock()
-        if let current { return current }
-        prepare()
-        guard let urls = Self.bundledModelURLs() else { return nil }
-        // 若后台还在加载，在当前后台拍照队列上直接就地加载 GPU 版（约 0.5 秒），不让首张照片白白跳过发丝抠图
-        loadPair(urls: urls, neuralEngine: false)
-        stateLock.lock()
-        let ready = models
-        stateLock.unlock()
-        return ready
-    }
-
-    private func loadPair(urls: (modnet: URL, vitmatte: URL), neuralEngine: Bool) {
+    private func loadNeuralEnginePair(urls: (modnet: URL, vitmatte: URL)) {
         let t0 = Date()
         let config = MLModelConfiguration()
-        config.computeUnits = neuralEngine ? .all : .cpuAndGPU
+        config.computeUnits = .all
         guard let mod = try? MLModel(contentsOf: urls.modnet, configuration: config),
               let vit = try? MLModel(contentsOf: urls.vitmatte, configuration: config),
               let built = Self.inspect(modnet: mod, vitmatte: vit) else {
-            print("[HairMatte] \(neuralEngine ? "神经网络引擎版" : "GPU 版")加载失败")
+            print("[HairMatte] 神经网络引擎版加载失败")
+            stateLock.lock()
+            prepareStarted = false
+            stateLock.unlock()
             return
         }
-        print(String(format: "[HairMatte] %@加载完成（MODNet %d / ViTMatte %d），用时 %.1f 秒",
-                     neuralEngine ? "神经网络引擎版" : "GPU 版", built.modnetSize, built.vitSize,
-                     Date().timeIntervalSince(t0)))
+        print(String(format: "[HairMatte] 神经网络引擎版加载完成（MODNet %d / ViTMatte %d），用时 %.1f 秒",
+                     built.modnetSize, built.vitSize, Date().timeIntervalSince(t0)))
         stateLock.lock()
-        if neuralEngine || !usingNeuralEngine {
-            models = built
-            if neuralEngine { usingNeuralEngine = true }
-        }
+        models = built
         stateLock.unlock()
     }
 

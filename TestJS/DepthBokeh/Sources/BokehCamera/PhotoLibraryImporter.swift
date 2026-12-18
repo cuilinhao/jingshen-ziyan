@@ -53,7 +53,7 @@ public enum PhotoLibraryImporter {
     ///   - maxLongSide: 编辑分辨率（长边），和拍照一样默认 3024
     ///   - segmentation: 分割开关（关掉只按深度虚化）
     ///   - onStatus: 进度文字（任意线程）
-    public static func makePhoto(from data: Data, fNumber: Float = 4.5, maxLongSide: Int = 3024,
+    public static func makePhoto(from data: Data, fNumber: Float = 2.8, maxLongSide: Int = 3024,
                                  segmentation: Bool = true,
                                  onStatus: @escaping @Sendable (String) -> Void = { _ in }) async throws
         -> CapturedDepthPhoto {
