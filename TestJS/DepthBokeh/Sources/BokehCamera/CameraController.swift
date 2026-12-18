@@ -48,6 +48,8 @@ public struct CapturedDepthPhoto: Identifiable {
     /// 眼镜那一块单独跑的 AI 深度（StillPhotoBuilder）：眼镜遮罩没收全的镜片按它补上（SubjectMatte.glassesByLocalDepth）。
     /// 没有眼镜、深度模型还没准备好时为 nil（照旧只用眼镜遮罩）
     public var glassesDepth: LocalDepth? = nil
+    /// 静态照片发丝级精细抠图遮罩（MODNet + ViTMatte-Small，传感器方向，0…1）；画面中无人像或未启用时为 nil
+    public var hairMatte: FloatMap? = nil
     /// 深度从哪来，编辑器里显示（「照片自带深度」「AI 深度」）；相机拍的为 nil
     public var depthSourceLabel: String? = nil
     /// 打开编辑器时提示一下（比如「拿不到原图，用的是已经虚化过的版本」）
@@ -381,6 +383,7 @@ public final class DepthCameraController: NSObject, ObservableObject, @unchecked
         let loadDepthModel = DepthModelStore.shared.isAvailableOffline
         DispatchQueue.global(qos: .userInitiated).async {
             PersonSegmenter.warmUpPhotoModels()
+            HairMatteEstimator.shared.prepare()
             if loadDepthModel { DepthModelStore.shared.prepare() }
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {

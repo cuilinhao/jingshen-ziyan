@@ -32,6 +32,8 @@ public final class BokehRenderer {
     public internal(set) var debugLow: PlanarImage?
     public internal(set) var debugRefinedDisparity: FloatMap?
     public internal(set) var debugBokeh: PlanarImage?
+    /// 上一次渲染的前景虚化覆盖率（0…1，低分辨率；没有前景层时为 nil），供全分辨率发丝合成避让前景遮挡
+    public internal(set) var lastForegroundCoverage: [Float]?
 
     // ---
     
@@ -61,6 +63,7 @@ public final class BokehRenderer {
             mark = t
         }
         renderTimings.removeAll(keepingCapacity: true)
+        lastForegroundCoverage = nil
 
         // ---- 1. 每个像素带符号的模糊半径 ----
         var s = [Float](repeating: 0, count: n)
@@ -321,6 +324,9 @@ public final class BokehRenderer {
             accR = [Float](repeating: 0, count: n); accG = [Float](repeating: 0, count: n)
             accB = [Float](repeating: 0, count: n); accA = [Float](repeating: 0, count: n)
             runLayers(Array((zeroIndex + 1)..<layerCount), additive: true)
+            var fgCov = [Float](repeating: 0, count: n)
+            for i in 0..<n { fgCov[i] = min(accA[i], 1) }
+            lastForegroundCoverage = fgCov
             compose { i, OR, OG, OB, AR, AG, AB, AA in
                 let a = AA[i]
                 if a <= 1e-5 { return }

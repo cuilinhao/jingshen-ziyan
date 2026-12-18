@@ -60,7 +60,8 @@ extension BokehRenderer {
             }
             if let sh = subject, let seeds {
                 d = SubjectMatte.apply(disparity: d, image: full, focusDisparity: lens.focusDisparity,
-                                       parameters: sh.parameters, scale: lens.relativeScale, seeds: seeds).0
+                                       parameters: sh.parameters, scale: lens.relativeScale,
+                                       seeds: seeds, lens: lens).0
             }
             return render(image: full, disparity: d, lens: lens, quality: quality, temporal: temporal,
                           centers: layerCenters,
@@ -90,7 +91,8 @@ extension BokehRenderer {
         var matte: FloatMap?
         if let sh = subject, let seeds {
             let res = SubjectMatte.apply(disparity: dLow, image: low, focusDisparity: lens.focusDisparity,
-                                         parameters: sh.parameters, scale: lens.relativeScale, seeds: seeds)
+                                         parameters: sh.parameters, scale: lens.relativeScale,
+                                         seeds: seeds, lens: lens)
             dLow = res.0; matte = res.1
         }
         lap("主体遮罩")
@@ -138,48 +140,119 @@ extension BokehRenderer {
             return (i0, i1, t)
         }
         let tx = table(W, lw), ty = table(H, lh)
+        let hair = lens.focusDisparity > 0 ? seeds?.hair : nil
+        let fgCov = lastForegroundCoverage
 
         var out = PlanarImage(width: W, height: H)
-        // 一次遍历：插值 7 张低分辨率图并合成
+        // 一次遍历：插值 7 张低分辨率图并合成（启用高分辨率发丝精修时同步按像素中心双线性采样发丝遮罩与深度）
         let srcs = [w, low.r, low.g, low.b, bokeh.r, bokeh.g, bokeh.b]
-        srcs[0].withUnsafeBufferPointer { wP in
-        srcs[1].withUnsafeBufferPointer { lrP in
-        srcs[2].withUnsafeBufferPointer { lgP in
-        srcs[3].withUnsafeBufferPointer { lbP in
-        srcs[4].withUnsafeBufferPointer { brP in
-        srcs[5].withUnsafeBufferPointer { bgP in
-        srcs[6].withUnsafeBufferPointer { bbP in
-        full.r.withUnsafeBufferPointer { frP in
-        full.g.withUnsafeBufferPointer { fgP in
-        full.b.withUnsafeBufferPointer { fbP in
-        out.r.withUnsafeMutableBufferPointer { orP in
-        out.g.withUnsafeMutableBufferPointer { ogP in
-        out.b.withUnsafeMutableBufferPointer { obP in
-        tx.i0.withUnsafeBufferPointer { x0P in
-        tx.i1.withUnsafeBufferPointer { x1P in
-        tx.t.withUnsafeBufferPointer { txP in
-            let Wt = wP.baseAddress!, LR = lrP.baseAddress!, LG = lgP.baseAddress!, LB = lbP.baseAddress!
-            let BR = brP.baseAddress!, BG = bgP.baseAddress!, BB = bbP.baseAddress!
-            let FR = frP.baseAddress!, FG = fgP.baseAddress!, FB = fbP.baseAddress!
-            let OR = orP.baseAddress!, OG = ogP.baseAddress!, OB = obP.baseAddress!
-            let X0 = x0P.baseAddress!, X1 = x1P.baseAddress!, TX = txP.baseAddress!
-            parallelFor(H) { y in
-                let r0 = Int(ty.i0[y]) * lw, r1 = Int(ty.i1[y]) * lw, fy = ty.t[y]
-                @inline(__always) func bil(_ P: UnsafePointer<Float>, _ a: Int, _ b: Int, _ fx: Float) -> Float {
-                    let top = P[r0 + a] + (P[r0 + b] - P[r0 + a]) * fx
-                    let bot = P[r1 + a] + (P[r1 + b] - P[r1 + a]) * fx
-                    return top + (bot - top) * fy
+        if let hair {
+            let hw = hair.alpha.width, hh = hair.alpha.height
+            let htx = table(W, hw), hty = table(H, hh)
+            let fgArr = fgCov ?? [Float](repeating: 0, count: 1)
+            let hasFg = fgCov != nil && fgCov!.count == lw * lh
+            srcs[0].withUnsafeBufferPointer { wP in
+            srcs[1].withUnsafeBufferPointer { lrP in
+            srcs[2].withUnsafeBufferPointer { lgP in
+            srcs[3].withUnsafeBufferPointer { lbP in
+            srcs[4].withUnsafeBufferPointer { brP in
+            srcs[5].withUnsafeBufferPointer { bgP in
+            srcs[6].withUnsafeBufferPointer { bbP in
+            full.r.withUnsafeBufferPointer { frP in
+            full.g.withUnsafeBufferPointer { fgP in
+            full.b.withUnsafeBufferPointer { fbP in
+            out.r.withUnsafeMutableBufferPointer { orP in
+            out.g.withUnsafeMutableBufferPointer { ogP in
+            out.b.withUnsafeMutableBufferPointer { obP in
+            tx.i0.withUnsafeBufferPointer { x0P in
+            tx.i1.withUnsafeBufferPointer { x1P in
+            tx.t.withUnsafeBufferPointer { txP in
+            hair.alpha.values.withUnsafeBufferPointer { haP in
+            hair.depth.values.withUnsafeBufferPointer { hdP in
+            htx.i0.withUnsafeBufferPointer { hx0P in
+            htx.i1.withUnsafeBufferPointer { hx1P in
+            htx.t.withUnsafeBufferPointer { htxP in
+            fgArr.withUnsafeBufferPointer { fcP in
+                let Wt = wP.baseAddress!, LR = lrP.baseAddress!, LG = lgP.baseAddress!, LB = lbP.baseAddress!
+                let BR = brP.baseAddress!, BG = bgP.baseAddress!, BB = bbP.baseAddress!
+                let FR = frP.baseAddress!, FG = fgP.baseAddress!, FB = fbP.baseAddress!
+                let OR = orP.baseAddress!, OG = ogP.baseAddress!, OB = obP.baseAddress!
+                let X0 = x0P.baseAddress!, X1 = x1P.baseAddress!, TX = txP.baseAddress!
+                let HA = haP.baseAddress!, HD = hdP.baseAddress!
+                let HX0 = hx0P.baseAddress!, HX1 = hx1P.baseAddress!, HTX = htxP.baseAddress!
+                let FC = fcP.baseAddress!
+                parallelFor(H) { y in
+                    let r0 = Int(ty.i0[y]) * lw, r1 = Int(ty.i1[y]) * lw, fy = ty.t[y]
+                    let hr0 = Int(hty.i0[y]) * hw, hr1 = Int(hty.i1[y]) * hw, hfy = hty.t[y]
+                    @inline(__always) func bil(_ P: UnsafePointer<Float>, _ a: Int, _ b: Int, _ fx: Float) -> Float {
+                        let top = P[r0 + a] + (P[r0 + b] - P[r0 + a]) * fx
+                        let bot = P[r1 + a] + (P[r1 + b] - P[r1 + a]) * fx
+                        return top + (bot - top) * fy
+                    }
+                    @inline(__always) func hbil(_ P: UnsafePointer<Float>, _ a: Int, _ b: Int, _ fx: Float) -> Float {
+                        let top = P[hr0 + a] + (P[hr0 + b] - P[hr0 + a]) * fx
+                        let bot = P[hr1 + a] + (P[hr1 + b] - P[hr1 + a]) * fx
+                        return top + (bot - top) * hfy
+                    }
+                    for x in 0..<W {
+                        let a = Int(X0[x]), b = Int(X1[x]), fx = TX[x]
+                        var wVal = bil(Wt, a, b, fx)
+                        let haIdx0 = Int(HX0[x]), haIdx1 = Int(HX1[x]), hfx = HTX[x]
+                        let haVal = hbil(HA, haIdx0, haIdx1, hfx)
+                        if haVal > 0.03 {
+                            let hdVal = hbil(HD, haIdx0, haIdx1, hfx)
+                            let fgCover = hasFg ? bil(FC, a, b, fx) : 0
+                            wVal = HairMatte.refineCompositeWeight(w: wVal, hairAlpha: haVal, hairDepth: hdVal,
+                                                                   fgCover: fgCover, lens: lens, lowLongSide: Ll)
+                        }
+                        let keep = 1 - wVal
+                        let i = y * W + x
+                        OR[i] = bil(BR, a, b, fx) + keep * (FR[i] - bil(LR, a, b, fx))
+                        OG[i] = bil(BG, a, b, fx) + keep * (FG[i] - bil(LG, a, b, fx))
+                        OB[i] = bil(BB, a, b, fx) + keep * (FB[i] - bil(LB, a, b, fx))
+                    }
                 }
-                for x in 0..<W {
-                    let a = Int(X0[x]), b = Int(X1[x]), fx = TX[x]
-                    let keep = 1 - bil(Wt, a, b, fx)
-                    let i = y * W + x
-                    OR[i] = bil(BR, a, b, fx) + keep * (FR[i] - bil(LR, a, b, fx))
-                    OG[i] = bil(BG, a, b, fx) + keep * (FG[i] - bil(LG, a, b, fx))
-                    OB[i] = bil(BB, a, b, fx) + keep * (FB[i] - bil(LB, a, b, fx))
+            }}}}}}}}}}}}}}}}}}}}}}
+        } else {
+            srcs[0].withUnsafeBufferPointer { wP in
+            srcs[1].withUnsafeBufferPointer { lrP in
+            srcs[2].withUnsafeBufferPointer { lgP in
+            srcs[3].withUnsafeBufferPointer { lbP in
+            srcs[4].withUnsafeBufferPointer { brP in
+            srcs[5].withUnsafeBufferPointer { bgP in
+            srcs[6].withUnsafeBufferPointer { bbP in
+            full.r.withUnsafeBufferPointer { frP in
+            full.g.withUnsafeBufferPointer { fgP in
+            full.b.withUnsafeBufferPointer { fbP in
+            out.r.withUnsafeMutableBufferPointer { orP in
+            out.g.withUnsafeMutableBufferPointer { ogP in
+            out.b.withUnsafeMutableBufferPointer { obP in
+            tx.i0.withUnsafeBufferPointer { x0P in
+            tx.i1.withUnsafeBufferPointer { x1P in
+            tx.t.withUnsafeBufferPointer { txP in
+                let Wt = wP.baseAddress!, LR = lrP.baseAddress!, LG = lgP.baseAddress!, LB = lbP.baseAddress!
+                let BR = brP.baseAddress!, BG = bgP.baseAddress!, BB = bbP.baseAddress!
+                let FR = frP.baseAddress!, FG = fgP.baseAddress!, FB = fbP.baseAddress!
+                let OR = orP.baseAddress!, OG = ogP.baseAddress!, OB = obP.baseAddress!
+                let X0 = x0P.baseAddress!, X1 = x1P.baseAddress!, TX = txP.baseAddress!
+                parallelFor(H) { y in
+                    let r0 = Int(ty.i0[y]) * lw, r1 = Int(ty.i1[y]) * lw, fy = ty.t[y]
+                    @inline(__always) func bil(_ P: UnsafePointer<Float>, _ a: Int, _ b: Int, _ fx: Float) -> Float {
+                        let top = P[r0 + a] + (P[r0 + b] - P[r0 + a]) * fx
+                        let bot = P[r1 + a] + (P[r1 + b] - P[r1 + a]) * fx
+                        return top + (bot - top) * fy
+                    }
+                    for x in 0..<W {
+                        let a = Int(X0[x]), b = Int(X1[x]), fx = TX[x]
+                        let keep = 1 - bil(Wt, a, b, fx)
+                        let i = y * W + x
+                        OR[i] = bil(BR, a, b, fx) + keep * (FR[i] - bil(LR, a, b, fx))
+                        OG[i] = bil(BG, a, b, fx) + keep * (FG[i] - bil(LG, a, b, fx))
+                        OB[i] = bil(BB, a, b, fx) + keep * (FB[i] - bil(LB, a, b, fx))
+                    }
                 }
-            }
-        }}}}}}}}}}}}}}}}
+            }}}}}}}}}}}}}}}}
+        }
         lap("合成")
         return out
     }

@@ -1006,6 +1006,7 @@ public final class LiveFrameAnalyzer {
         measuredMask: [Float]?,
         objectFocusPoint: (Float, Float)?,
         highlightExclusion: FloatMap?,
+        hairMatte: FloatMap? = nil,
         selectObject: () -> (mask: FloatMap, changed: [Float]?)?
     ) -> SubjectSeeds {
         var person = initialPerson
@@ -1119,6 +1120,12 @@ public final class LiveFrameAnalyzer {
             let p = seeds?.people
             seeds?.people = HDRHighlights.maxMerge(p, ex.resized(width: map.width, height: map.height))
         }
+        // 静态照片高分辨率发丝精修：从已剔除空隙与透射的人物内部沿发丝连通传播归属视差
+        if let hm = hairMatte, let allPeople = people, seeds != nil {
+            seeds?.hair = HairMatte.prepare(matte: hm, depth: map, allPeople: allPeople,
+                                            focusedPerson: personSubject, focusDisparity: focusD,
+                                            edgeBand: band, transmission: transmission)
+        }
         return seeds!
     }
 
@@ -1144,7 +1151,8 @@ public final class LiveFrameAnalyzer {
                                  personInstances: FloatMap? = nil, focalLength35mm: Float? = nil,
                                  lockedFocusDisparity: Float? = nil, highlightExclusion: FloatMap? = nil,
                                  faceBand: FloatMap? = nil, glassesMatte: FloatMap? = nil,
-                                 glassesFollowDepth: Bool = false, glassesDepth: LocalDepth? = nil) -> FramePlan {
+                                 glassesFollowDepth: Bool = false, glassesDepth: LocalDepth? = nil,
+                                 hairMatte: FloatMap? = nil) -> FramePlan {
         var map = DepthRefiner.fillInvalid(disparity, guide: colors)
         let lowLongSide = max(320, outputLongSide / max(1, settings.blurDownscale))
         // 拍照时锁定了对焦：用锁定的距离（重新构图以后对焦点上可能已经是别的东西）
@@ -1201,6 +1209,7 @@ public final class LiveFrameAnalyzer {
                 instances: instanceInput, objectReach: objectReach, measuredMask: measuredMask,
                 objectFocusPoint: measuredMask != nil ? focusPoint : nil,
                 highlightExclusion: highlightExclusion,
+                hairMatte: hairMatte,
                 selectObject: {
                     guard let labels = objectLabels,
                           let inst = SubjectMatte.instanceAt(labels, point: focusPoint) else { return nil }

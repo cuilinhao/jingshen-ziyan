@@ -238,6 +238,53 @@ final class MetalParityTests: XCTestCase {
         }
     }
 
+    /// 静态照片发丝精修（hairRefineKernel + compositeKernel 全分辨率发丝权重微调）：
+    /// 同时覆盖对焦在人身上（细发丝清晰 + 前景遮挡保护）与对焦在背景上（焦外发丝随头部进入前景虚化），
+    /// 验证 CPU 与 GPU 逐阶段严格一致。
+    func testHairMatteParity() throws {
+        let r = try makeRenderer()
+        let scene = Self.makeScene(width: 480, height: 360, depthWidth: 160, depthHeight: 120, withPerson: true)
+        let W = scene.image.width, H = scene.image.height
+        // 构造带头顶 2px 飘丝环的高分辨率发丝遮罩（模仿 MODNet + ViTMatte 输出）
+        var hair = FloatMap(width: W, height: H)
+        for y in 0..<H {
+            for x in 0..<W {
+                let px = Float(x) / Float(W) - 0.5, py = Float(y) / Float(H) - 0.2
+                if px * px + py * py < 0.012 || (abs(px) < 0.1 && py > 0 && py < 0.45) {
+                    hair[x, y] = 1.0
+                }
+                // 头顶上方伸出的细发丝拱环
+                let ax = Float(x) - Float(W) * 0.5
+                let archY = Float(H) * 0.06 + 0.004 * ax * ax
+                if abs(ax) < 55 && abs(Float(y) - archY) <= 1.5 {
+                    hair[x, y] = 0.85
+                }
+            }
+        }
+        var settings = LiveFrameAnalyzer.Settings()
+        settings.layersPerSide = 7
+
+        // 场景 1：对焦在人身上
+        let planPerson = LiveFrameAnalyzer.stillPlan(
+            disparity: scene.disparity, relativeDepth: false, colors: scene.colors,
+            fNumber: 1.4, focusPoint: (0.5, 0.2), personMask: scene.person,
+            outputLongSide: W, settings: settings, hairMatte: hair)
+        XCTAssertNotNil(planPerson.seeds?.hair, "对焦在人身上应生成 HairRefinement")
+        let d1 = try compareFrame(r, cpu: BokehRenderer(), scene: scene, plan: planPerson, quality: .photo,
+                                  refinePasses: 2, cpuTemporal: nil, gpuTemporal: nil, label: "发丝·对焦人物")
+        check(d1, "发丝·对焦人物")
+
+        // 场景 2：对焦在远处背景（左上角）
+        let planBg = LiveFrameAnalyzer.stillPlan(
+            disparity: scene.disparity, relativeDepth: false, colors: scene.colors,
+            fNumber: 1.4, focusPoint: (0.12, 0.15), personMask: scene.person,
+            outputLongSide: W, settings: settings, hairMatte: hair)
+        XCTAssertNotNil(planBg.seeds?.hair, "对焦在背景上且画面有人像时也应生成 HairRefinement")
+        let d2 = try compareFrame(r, cpu: BokehRenderer(), scene: scene, plan: planBg, quality: .photo,
+                                  refinePasses: 2, cpuTemporal: nil, gpuTemporal: nil, label: "发丝·对焦背景")
+        check(d2, "发丝·对焦背景")
+    }
+
     /// 拍照编辑（两遍引导滤波、照片质量、没有跨帧状态）：LiDAR 和双摄相对深度各一次
     func testPhotoParity() throws {
         let r = try makeRenderer()

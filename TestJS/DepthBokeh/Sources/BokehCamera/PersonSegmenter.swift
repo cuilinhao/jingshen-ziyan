@@ -447,5 +447,27 @@ enum CameraImageOrientation {
         }
         return FloatMap(width: rawWidth, height: rawHeight, values: raw)
     }
+
+    /// `sensorMap` 的精确逆变换：把传感器像素坐标下的遮罩按同一旋转转正为正向画面坐标。
+    static func uprightMap(_ map: FloatMap, orientation: CGImagePropertyOrientation = .right) -> FloatMap {
+        let turns = quarterTurns(for: orientation)
+        if turns == 0 { return map }
+        let rawWidth = map.width, rawHeight = map.height
+        let width = turns % 2 == 0 ? rawWidth : rawHeight
+        let height = turns % 2 == 0 ? rawHeight : rawWidth
+        var upright = [Float](repeating: 0, count: map.values.count)
+        for y in 0..<rawHeight {
+            for x in 0..<rawWidth {
+                let index: Int
+                switch turns {
+                case 1: index = x * width + width - 1 - y
+                case 2: index = (height - 1 - y) * width + width - 1 - x
+                default: index = (height - 1 - x) * width + y
+                }
+                upright[index] = map.values[y * rawWidth + x]
+            }
+        }
+        return FloatMap(width: width, height: height, values: upright)
+    }
 }
 #endif

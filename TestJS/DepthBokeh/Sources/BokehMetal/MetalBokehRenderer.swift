@@ -76,7 +76,7 @@ public final class MetalBokehRenderer {
         "downsampleKernel", "boxHKernel", "boxVKernel", "minHKernel", "minVKernel",
         "upsampleDepthKernel", "gfPrepareGrayKernel", "gfCoeffGrayKernel", "gfApplyGrayKernel",
         "temporalDepthKernel", "subjectCoreKernel", "gfPrepareColorKernel", "gfCoeffColorKernel",
-        "gfApplyColorKernel", "subjectFixKernel", "glassesTransmissionKernel", "cocKernel", "boostKernel", "layerTilesKernel",
+        "gfApplyColorKernel", "subjectFixKernel", "hairRefineKernel", "glassesTransmissionKernel", "cocKernel", "boostKernel", "layerTilesKernel",
         "dilateTilesKernel", "layerPrefixKernel", "layerDiskKernel", "layerUpsampleKernel",
         "layerDirectKernel", "clearKernel", "clearUIntKernel", "pullKernel", "pushTopKernel", "pushKernel",
         "finishBokehKernel", "defocusWeightKernel", "stabilizeBokehKernel", "compositeKernel",
@@ -131,7 +131,7 @@ public final class MetalBokehRenderer {
             cropOrigin: SIMD2(reg.x / Float(source.width), reg.y / Float(source.height)),
             cropSize: SIMD2(reg.width / Float(source.width), reg.height / Float(source.height)),
             readOrigin: SIMD2(Int32(reg.x), Int32(reg.y)), directRead: direct ? 1 : 0,
-            encodeSRGB: encodeSRGB ? 1 : 0, effect: 0, pad0: 0, pad1: 0, pad2: 0)
+            encodeSRGB: encodeSRGB ? 1 : 0, effect: 0, hasHair: 0, pad1: 0, pad2: 0)
 
         guard plan.renderEffect else {
             // 景深淡出到几乎没有（主体太近）：直接输出原图
@@ -189,6 +189,10 @@ public final class MetalBokehRenderer {
                                     values: zip(mask.values, disparity.values).map { $0 * $1 })
             return (slot.upload(mask, into: \.transmissionMask, device: device),
                     slot.upload(weighted, into: \.transmissionDepth, device: device))
+        }
+        let hairTex = seeds?.hair.map { hair -> (alpha: MTLTexture, depth: MTLTexture) in
+            (slot.upload(hair.alpha, into: \.hairAlpha, device: device),
+             slot.upload(hair.depth, into: \.hairDepth, device: device))
         }
 
         var gpuLens = GPULens(lens, longSide: L)
@@ -341,16 +345,30 @@ public final class MetalBokehRenderer {
             }
             depthCur = fixed
             matte = ws.alpha
-            if let transmissionTex {
-                // 主体修正结束后，core/depthCore 不再使用；复用为输出，避免纹理读写别名，
-                // 同时保留 refinedDepth 调试纹理及跨帧深度历史。
-                run(enc, "glassesTransmissionKernel", lw, lh) { e in
-                    e.setTexture(fixed, index: 0); e.setTexture(ws.alpha, index: 1)
-                    e.setTexture(transmissionTex.mask, index: 2); e.setTexture(transmissionTex.weightedDepth, index: 3)
+            if let hairTex {
+                // 主体修正结束后 core/depthCore 不再使用；写入 ws.depthCore / ws.core，避免覆盖 refinedDepth
+                var hairNorm = sp.normScale
+                run(enc, "hairRefineKernel", lw, lh) { e in
+                    e.setTexture(depthCur, index: 0); e.setTexture(ws.alpha, index: 1)
+                    e.setTexture(hairTex.alpha, index: 2); e.setTexture(hairTex.depth, index: 3)
                     e.setTexture(ws.depthCore, index: 4); e.setTexture(ws.core, index: 5)
+                    self.setValue(e, &gpuLens, 0); self.setValue(e, &hairNorm, 1)
                 }
                 depthCur = ws.depthCore
                 matte = ws.core
+            }
+            if let transmissionTex {
+                // 若前面已跑 hairRefineKernel（输出在 depthCore/core），则写回 fixed/ws.alpha（仍不触碰 refinedDepth）；
+                // 否则写进 depthCore/core，与原路径完全一致。
+                let outDepth = hairTex != nil ? fixed : ws.depthCore
+                let outAlpha = hairTex != nil ? ws.alpha : ws.core
+                run(enc, "glassesTransmissionKernel", lw, lh) { e in
+                    e.setTexture(depthCur, index: 0); e.setTexture(matte!, index: 1)
+                    e.setTexture(transmissionTex.mask, index: 2); e.setTexture(transmissionTex.weightedDepth, index: 3)
+                    e.setTexture(outDepth, index: 4); e.setTexture(outAlpha, index: 5)
+                }
+                depthCur = outDepth
+                matte = outAlpha
             }
         }
 
@@ -454,10 +472,14 @@ public final class MetalBokehRenderer {
 
         // ---- 8. 合成到全分辨率 ----
         composite.effect = fullRes ? 2 : 1
+        composite.hasHair = (!fullRes && hairTex != nil) ? 1 : 0
         run(enc, "compositeKernel", W, H) { e in
             e.setTexture(source, index: 0); e.setTexture(low, index: 1); e.setTexture(bokehFinal, index: 2)
             e.setTexture(ws.w, index: 3); e.setTexture(output, index: 4)
+            e.setTexture(hairTex?.alpha ?? self.dummy, index: 5)
+            e.setTexture(hairTex?.depth ?? self.dummy, index: 6)
             self.setValue(e, &composite, 0)
+            self.setValue(e, &gpuLens, 1)
         }
         enc.endEncoding()
 
@@ -861,6 +883,8 @@ final class UploadSlot {
     var colorBlock: MTLTexture?
     var transmissionMask: MTLTexture?
     var transmissionDepth: MTLTexture?
+    var hairAlpha: MTLTexture?
+    var hairDepth: MTLTexture?
 
     func upload(_ map: FloatMap, into key: ReferenceWritableKeyPath<UploadSlot, MTLTexture?>, device: MTLDevice) -> MTLTexture {
         var t = self[keyPath: key]
@@ -995,7 +1019,7 @@ struct GPUComposite {
     var directRead: Int32
     var encodeSRGB: Int32
     var effect: Int32
-    var pad0: Int32
+    var hasHair: Int32
     var pad1: Int32
     var pad2: Int32
 }

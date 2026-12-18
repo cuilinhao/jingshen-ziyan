@@ -662,6 +662,42 @@ kernel void subjectFixKernel(texture2d<float, access::read> depth [[texture(0)]]
     outTex.write(float4(v, 0.0f, 0.0f, 0.0f), gid);
 }
 
+// 静态照片发丝精修（HairMatte.apply）：在引导滤波和主体遮罩之后、眼镜透射与分层虚化之前，
+// 将高分辨率发丝归属视差写入细发丝与辫子，避免引导滤波抹平 1-2px 飘丝。
+kernel void hairRefineKernel(texture2d<float, access::read> depth [[texture(0)]],
+                             texture2d<float, access::read> alpha [[texture(1)]],
+                             texture2d<float, access::read> hairAlpha [[texture(2)]],
+                             texture2d<float, access::read> hairDepth [[texture(3)]],
+                             texture2d<float, access::write> depthOut [[texture(4)]],
+                             texture2d<float, access::write> alphaOut [[texture(5)]],
+                             constant LensParams& lens [[buffer(0)]],
+                             constant float& normScale [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    uint w = depthOut.get_width(), h = depthOut.get_height();
+    if (gid.x >= w || gid.y >= h) { return; }
+    float d = depth.read(gid).x;
+    float a = alpha.read(gid).x;
+    float ha = resampleTex(hairAlpha, gid, w, h).x;
+    float hd = resampleTex(hairDepth, gid, w, h).x;
+    if (ha > 0.04f && hd > 0.0f) {
+        float occluderMargin = 0.08f * max(normScale, 1e-3f);
+        if (d <= hd + occluderMargin) {
+            float hr = fabs(signedBlurRadius(hd, lens));
+            float blend = hr < 0.25f ? smoothstepf(0.12f, 0.42f, ha) : smoothstepf(0.04f, 0.16f, ha);
+            if (blend > 0.0f) {
+                d = d + blend * (hd - d);
+                if (hr < 0.25f) {
+                    a = max(a, blend);
+                } else {
+                    a *= 1.0f - blend;
+                }
+            }
+        }
+    }
+    depthOut.write(float4(d, 0.0f, 0.0f, 0.0f), gid);
+    alphaOut.write(float4(a, 0.0f, 0.0f, 0.0f), gid);
+}
+
 // 可信透射背景在主体保护之后恢复；mask 和预乘深度都按像素中心双线性采样。
 kernel void glassesTransmissionKernel(texture2d<float, access::read> depth [[texture(0)]],
                                       texture2d<float, access::read> alpha [[texture(1)]],
@@ -1116,8 +1152,10 @@ kernel void finishBokehKernel(device const float4* acc [[buffer(0)]],
         float s = smoothstepf(0.3f, 0.7f, a), inv = 1.0f / a;
         o = a4.rgb * inv * s + o * (1.0f - s);
     }
+    float fgCov = 0.0f;
     if (hasForeground != 0) {
         float4 c = fg[i];
+        fgCov = min(c.a, 1.0f);
         if (c.a > 1e-5f) {
             // 覆盖率超过 1（不同前景物体的虚化互相重叠）时按权重平均颜色
             float coverage = min(c.a, 1.0f), scale = coverage / c.a;
@@ -1125,7 +1163,7 @@ kernel void finishBokehKernel(device const float4* acc [[buffer(0)]],
             o = o * k + c.rgb * scale;
         }
     }
-    outTex.write(float4(o, 1.0f), gid);
+    outTex.write(float4(o, fgCov), gid);
 }
 
 // ================================================================ 9. 虚化程度 w、焦外跨帧稳定、合成（DetailPreserving）
@@ -1171,7 +1209,7 @@ struct CompositeParams {
     int directRead;
     int encodeSRGB;           // 1 = 输出 sRGB 编码值（显示用 bgra8Unorm），0 = 线性光（测试）
     int effect;               // 0 = 没有虚化，直接输出原图；1 = 双分辨率合成；2 = 只输出虚化结果
-    int pad0;
+    int hasHair;              // 1 = 启用高分辨率发丝权重微调（hairAlpha / hairDepth）
     int pad1;
     int pad2;
 };
@@ -1182,7 +1220,10 @@ kernel void compositeKernel(texture2d<float, access::sample> src [[texture(0)]],
                             texture2d<float, access::read> bokeh [[texture(2)]],
                             texture2d<float, access::read> wTex [[texture(3)]],
                             texture2d<float, access::write> outTex [[texture(4)]],
+                            texture2d<float, access::read> hairAlpha [[texture(5)]],
+                            texture2d<float, access::read> hairDepth [[texture(6)]],
                             constant CompositeParams& p [[buffer(0)]],
+                            constant LensParams& lens [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]]) {
     uint W = outTex.get_width(), H = outTex.get_height();
     if (gid.x >= W || gid.y >= H) { return; }
@@ -1198,12 +1239,32 @@ kernel void compositeKernel(texture2d<float, access::sample> src [[texture(0)]],
     if (p.effect != 0) {
         float sx = float(low.get_width()) / float(W), sy = float(low.get_height()) / float(H);
         float fx = (float(gid.x) + 0.5f) * sx, fy = (float(gid.y) + 0.5f) * sy;
+        float4 bk = bilinearTex(bokeh, fx, fy);
         if (p.effect == 2) {
             // 模糊就在全分辨率上算的（低分辨率和输出一样大）：直接输出虚化结果
-            o = bilinearTex(bokeh, fx, fy).rgb;
+            o = bk.rgb;
         } else {
-            float keep = 1.0f - bilinearTex(wTex, fx, fy).x;
-            o = bilinearTex(bokeh, fx, fy).rgb + keep * (full - bilinearTex(low, fx, fy).rgb);
+            float wVal = bilinearTex(wTex, fx, fy).x;
+            if (p.hasHair != 0) {
+                float ha = resampleTex(hairAlpha, gid, W, H).x;
+                if (ha > 0.03f) {
+                    float hd = resampleTex(hairDepth, gid, W, H).x;
+                    if (hd > 0.0f) {
+                        float hr = fabs(signedBlurRadius(hd, lens));
+                        float hairBlur = smoothstepf(0.25f, 0.9f, hr);
+                        if (hairBlur > 0.5f) {
+                            wVal = max(wVal, smoothstepf(0.03f, 0.14f, ha) * hairBlur);
+                        } else {
+                            float sharpHair = smoothstepf(0.12f, 0.45f, ha)
+                                * (1.0f - hairBlur)
+                                * (1.0f - smoothstepf(0.05f, 0.35f, bk.a));
+                            wVal = min(wVal, 1.0f - sharpHair);
+                        }
+                    }
+                }
+            }
+            float keep = 1.0f - wVal;
+            o = bk.rgb + keep * (full - bilinearTex(low, fx, fy).rgb);
         }
     }
     if (p.encodeSRGB != 0) {

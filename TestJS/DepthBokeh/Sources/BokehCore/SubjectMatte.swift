@@ -110,15 +110,18 @@ public struct SubjectSeeds {
     public var colorBlock: FloatMap?
     /// 拍照眼镜中可信的透射背景：与主体保护分开，在最终深度修正后恢复。
     public var transmission: GlassesTransmission?
+    /// 静态照片的高分辨率发丝精修数据（MODNet + ViTMatte-Small）：nil = 不启用（实时预览与未启用照片零开销）
+    public var hair: HairRefinement?
 
     public init(connect: FloatMap? = nil, extra: FloatMap? = nil, person: FloatMap? = nil, people: FloatMap? = nil,
-                colorBlock: FloatMap? = nil, transmission: GlassesTransmission? = nil) {
+                colorBlock: FloatMap? = nil, transmission: GlassesTransmission? = nil, hair: HairRefinement? = nil) {
         self.connect = connect
         self.extra = extra
         self.person = person
         self.people = people
         self.colorBlock = colorBlock
         self.transmission = transmission
+        self.hair = hair
     }
 }
 
@@ -230,7 +233,7 @@ public enum SubjectMatte {
     /// - Returns: (修正后的视差, 遮罩 α)
     public static func apply(disparity: FloatMap, image: PlanarImage, focusDisparity df: Float,
                              parameters p: SubjectMatteParameters, scale: Float? = nil,
-                             seeds: SubjectSeeds) -> (FloatMap, FloatMap) {
+                             seeds: SubjectSeeds, lens: LensParameters? = nil) -> (FloatMap, FloatMap) {
         let w = disparity.width, h = disparity.height, n = w * h
         precondition(image.width == w && image.height == h)
         guard df > 0 else { return (disparity, FloatMap(width: w, height: h)) }
@@ -275,6 +278,12 @@ public enum SubjectMatte {
                 v += leak * (farNearby[i] - v)
             }
             out[i] = v
+        }
+        if let hair = seeds.hair, let lens {
+            var optAlpha: [Float]? = alpha
+            HairMatte.apply(disparity: &out, matte: &optAlpha, width: w, height: h,
+                            hair: hair, lens: lens, normScale: norm)
+            if let updated = optAlpha { alpha = updated }
         }
         if let transmission = seeds.transmission {
             let t = transmission.sampled(width: w, height: h)

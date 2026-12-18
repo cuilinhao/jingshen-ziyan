@@ -1,6 +1,7 @@
 #if canImport(Metal)
 import Foundation
 import Metal
+import BokehCore
 
 /// 屏幕上的一点 ↔ 帧上的一点。帧是传感器方向（横）的，竖屏显示时顺时针转 90°，
 /// 按比例放进视图（fit：留黑边，fill：裁掉多出来的），再以中心放大 zoom 倍（帧的倍率比此刻的刻度小多少就放大多少）。
@@ -54,7 +55,8 @@ extension MetalBokehRenderer {
             cropOrigin: SIMD2(reg.x / Float(source.width), reg.y / Float(source.height)),
             cropSize: SIMD2(reg.width / Float(source.width), reg.height / Float(source.height)),
             readOrigin: SIMD2(Int32(reg.x), Int32(reg.y)), directRead: direct ? 1 : 0,
-            encodeSRGB: encodeSRGB ? 1 : 0, effect: 0, pad0: 0, pad1: 0, pad2: 0)
+            encodeSRGB: encodeSRGB ? 1 : 0, effect: 0, hasHair: 0, pad1: 0, pad2: 0)
+        var dummyLens = GPULens(LensParameters(fNumber: 2.8, focusDisparity: 1), longSide: max(output.width, output.height))
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         enc.label = "原图"
         guard let pipeline = pipeline(named: "compositeKernel") else { enc.endEncoding(); return }
@@ -62,7 +64,9 @@ extension MetalBokehRenderer {
         enc.setTexture(source, index: 0)
         enc.setTexture(placeholder, index: 1); enc.setTexture(placeholder, index: 2); enc.setTexture(placeholder, index: 3)
         enc.setTexture(output, index: 4)
+        enc.setTexture(placeholder, index: 5); enc.setTexture(placeholder, index: 6)
         withUnsafeBytes(of: &p) { enc.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+        withUnsafeBytes(of: &dummyLens) { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
         let tw = pipeline.threadExecutionWidth
         enc.dispatchThreads(MTLSize(width: output.width, height: output.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: tw, height: max(1, min(8, pipeline.maxTotalThreadsPerThreadgroup / tw)), depth: 1))

@@ -100,6 +100,11 @@ enum StillPhotoBuilder {
             photo.glassesDepth = glassesDepth(cg, orientation: o, glasses: glasses, person: person)
             mark(photo.glassesDepth != nil ? "眼镜深度" : "没有眼镜深度")
         }
+        // 高分辨率发丝抠图（MODNet + ViTMatte-Small）：仅在画面有人像时运行，让伸出头部的发丝与辫子随头发一起清晰或虚化
+        if let person {
+            photo.hairMatte = HairMatteEstimator.shared.estimate(cgImage: cg, orientation: o, personMask: person)
+            mark(photo.hairMatte != nil ? "发丝抠图" : "没有发丝抠图")
+        }
         return Output(photo: photo, alignedGain: alignedGain)
     }
 

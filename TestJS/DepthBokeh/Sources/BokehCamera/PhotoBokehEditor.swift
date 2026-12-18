@@ -275,7 +275,8 @@ public final class PhotoBokehEditor: ObservableObject, @unchecked Sendable {
                                                highlightExclusion: photo.highlightExclusion,
                                                faceBand: photo.faceBand, glassesMatte: photo.glassesMatte,
                                                glassesFollowDepth: photo.glassesFollowDepth,
-                                               glassesDepth: photo.glassesDepth)
+                                               glassesDepth: photo.glassesDepth,
+                                               hairMatte: photo.hairMatte)
         if let ui = renderOnGPU(plan, image: img, fullResolution: fullResolution) { return (ui, plan.focusDisparity) }
         return (renderOnCPU(plan, image: img), plan.focusDisparity)
     }
